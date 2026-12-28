@@ -1,0 +1,256 @@
+package com.fastlan.qingzhou.backend
+
+import com.fastlan.qingzhou.backend.model.DevicePlatform
+import com.fastlan.qingzhou.backend.model.FileVisibility
+import com.fastlan.qingzhou.backend.model.LocalDevice
+import com.fastlan.qingzhou.backend.model.ServiceState
+import com.fastlan.qingzhou.backend.model.TransferOutcome
+import com.fastlan.qingzhou.backend.net.RemoteAccessPolicy
+import com.fastlan.qingzhou.backend.protocol.ErrorCode
+import com.fastlan.qingzhou.backend.protocol.UserMessages
+import com.fastlan.qingzhou.backend.session.BackendConfig
+import com.fastlan.qingzhou.backend.session.QingzhouEngine
+import com.fastlan.qingzhou.backend.session.RemoteFilesOutcome
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.UUID
+
+class PublicChannelTest {
+    private suspend fun startPair(): Triple<EngineRig, EngineRig, Pair<Int, Int>> {
+        val storeA = MemoryReceiveStore()
+        val storeB = MemoryReceiveStore()
+        val a = buildEngine("PC-A", storeA)
+        val b = buildEngine("Phone-B", storeB)
+        a.engine.startForeground()
+        b.engine.startForeground()
+        connectDevices(a, b)
+        connectDevices(b, a)
+        return Triple(a, b, a.engine.status.value.httpPort!! to b.engine.status.value.httpPort!!)
+    }
+
+    private suspend fun shutdown(a: EngineRig, b: EngineRig) {
+        runCatching { b.engine.stopToBackground() }
+        runCatching { a.engine.stopToBackground() }
+        runCatching { b.engine.shutdown() }
+        runCatching { a.engine.shutdown() }
+    }
+
+    @Test
+    fun visibilityControlsPublicListingAndContentEndpoint() = runBlocking {
+        val (a, b, ports) = startPair()
+        val portA = ports.first
+        val urlA = "http://127.0.0.1:$portA"
+        try {
+            val data = ByteArray(400_000) { ((it * 5) and 0xFF).toByte() }
+            val source = BytesSource("公共 报告.pdf", data = data, chunkSize = 64 * 1024)
+            val published = a.engine.publish(source)
+            assertEquals(FileVisibility.PRIVATE, published.visibility)
+            assertEquals(FileVisibility.PRIVATE, a.engine.publishedFiles.value.single().visibility)
+            assertEquals(0, source.openCount.get())
+
+            // New files are private: absent from the public channel, still reachable for device detail.
+            assertEquals("{\"files\":[]}", httpGet("$urlA/api/v1/public/files").body().toString(Charsets.UTF_8))
+            val privatePublic = httpGet("$urlA/api/v1/public/files/${published.fileId}/content")
+            assertEquals(404, privatePublic.statusCode())
+            assertEquals("FILE_NOT_FOUND", jsonField(privatePublic.body().toString(Charsets.UTF_8), "code"))
+            assertEquals(0, source.openCount.get())
+            assertEquals(200, httpGet("$urlA/api/v1/files/${published.fileId}/content").statusCode())
+
+            // Toggle public: memory-only, visible on the public channel, browser friendly download headers.
+            assertTrue(a.engine.setVisibility(published.fileId, FileVisibility.PUBLIC))
+            assertFalse(a.engine.setVisibility(published.fileId, FileVisibility.PUBLIC)) // already public
+            assertEquals(FileVisibility.PUBLIC, a.engine.publishedFiles.value.single().visibility)
+
+            val publicList = httpGet("$urlA/api/v1/public/files")
+            assertEquals(200, publicList.statusCode())
+            val publicText = publicList.body().toString(Charsets.UTF_8)
+            assertTrue(publicText, publicText.contains("\"fileId\":\"${published.fileId}\""))
+            assertTrue(publicText, publicText.contains("\"name\":\"公共 报告.pdf\""))
+            assertTrue(publicText, publicText.contains("\"size\":400000"))
+
+            val publicContent = httpGet("$urlA/api/v1/public/files/${published.fileId}/content")
+            assertEquals(200, publicContent.statusCode())
+            assertArrayEquals(data, publicContent.body())
+            assertEquals("application/octet-stream", publicContent.headers().firstValue("Content-Type").orElse(""))
+            assertEquals("identity", publicContent.headers().firstValue("Content-Encoding").orElse(""))
+            assertEquals(data.size.toString(), publicContent.headers().firstValue("Content-Length").orElse(""))
+            assertEquals("no-store", publicContent.headers().firstValue("Cache-Control").orElse(""))
+            val disposition = publicContent.headers().firstValue("Content-Disposition").orElse("")
+            assertTrue(disposition, disposition.startsWith("attachment; filename=\""))
+            assertTrue(disposition, disposition.contains("filename*=UTF-8''"))
+            assertTrue(disposition, disposition.contains("%E5%85%AC%E5%85%B1%20%E6%8A%A5%E5%91%8A.pdf"))
+            // Two opens so far: the earlier private-endpoint request and this public-endpoint request.
+            assertEquals(2, source.openCount.get())
+
+            // Existing private listing still exposes all local files (device detail view).
+            val all = httpGet("$urlA/api/v1/files").body().toString(Charsets.UTF_8)
+            assertTrue(all.contains(published.fileId))
+
+            // Back to private: disappears from public list and public content becomes 404.
+            assertTrue(a.engine.setVisibility(published.fileId, FileVisibility.PRIVATE))
+            assertEquals("{\"files\":[]}", httpGet("$urlA/api/v1/public/files").body().toString(Charsets.UTF_8))
+            val afterPrivate = httpGet("$urlA/api/v1/public/files/${published.fileId}/content")
+            assertEquals(404, afterPrivate.statusCode())
+            assertEquals("FILE_NOT_FOUND", jsonField(afterPrivate.body().toString(Charsets.UTF_8), "code"))
+            assertFalse(a.engine.setVisibility("missing-file", FileVisibility.PUBLIC))
+        } finally {
+            shutdown(a, b)
+        }
+    }
+
+    @Test
+    fun remotePublicListingAndPublicDownloadUsePublicEndpoint() = runBlocking {
+        val (a, b, _) = startPair()
+        try {
+            val publicData = ByteArray(150_000) { (it % 199).toByte() }
+            val privateSource = BytesSource("私有.txt", data = ByteArray(10) { 1 })
+            val publicSource = BytesSource("公开资料.zip", data = publicData, chunkSize = 40_000)
+            val private = a.engine.publish(privateSource)
+            val pub = a.engine.publish(publicSource, FileVisibility.PUBLIC)
+            assertEquals(FileVisibility.PRIVATE, private.visibility)
+
+            val listed = b.engine.listRemotePublicFiles(a.engine.localDevice.deviceId)
+            assertTrue(listed is RemoteFilesOutcome.Success)
+            val files = (listed as RemoteFilesOutcome.Success).files
+            assertEquals(1, files.size)
+            assertEquals(pub.fileId, files.single().fileId)
+            assertEquals("公开资料.zip", files.single().name)
+            assertEquals(publicData.size.toLong(), files.single().sizeBytes)
+
+            // Public content download succeeds and lands through the single pending receive path.
+            val downloaded = b.engine.downloadRemoteFile(
+                a.engine.localDevice.deviceId,
+                files.single().fileId,
+                files.single().name,
+                files.single().sizeBytes,
+                publicContent = true
+            )
+            assertTrue("unexpected $downloaded", downloaded is TransferOutcome.Completed)
+            assertArrayEquals(publicData, (b.store as MemoryReceiveStore).committedBytes("公开资料.zip"))
+
+            // Device-detail listing still includes both files.
+            val detail = b.engine.listRemoteFiles(a.engine.localDevice.deviceId)
+            assertEquals(2, (detail as RemoteFilesOutcome.Success).files.size)
+
+            // If the sender hides the file, a public-endpoint request returns 404 before creating a payload.
+            a.engine.setVisibility(pub.fileId, FileVisibility.PRIVATE)
+            val createdBefore = (b.store as MemoryReceiveStore).createdCount
+            val denied = b.engine.downloadRemoteFile(
+                a.engine.localDevice.deviceId,
+                pub.fileId,
+                pub.name,
+                pub.sizeBytes,
+                publicContent = true
+            )
+            assertTrue(denied is TransferOutcome.Failed)
+            assertEquals(ErrorCode.FILE_NOT_FOUND, (denied as TransferOutcome.Failed).errorCode)
+            assertEquals(UserMessages.SOURCE_UNAVAILABLE, denied.userMessage)
+            assertEquals(createdBefore, (b.store as MemoryReceiveStore).createdCount)
+
+            // Missing device / offline engine outcomes are reported without touching files.
+            val offline = b.engine.listRemotePublicFiles("missing-device")
+            assertTrue(offline is RemoteFilesOutcome.Failed)
+            assertEquals(UserMessages.PEER_OFFLINE, (offline as RemoteFilesOutcome.Failed).userMessage)
+            a.engine.stopToBackground()
+            assertNull(a.engine.browserUrl())
+            assertTrue(b.engine.listRemotePublicFiles(a.engine.localDevice.deviceId) is RemoteFilesOutcome.Failed)
+        } finally {
+            shutdown(a, b)
+        }
+    }
+
+    @Test
+    fun sharedWebPageAssetsAreServedFromClasspath() = runBlocking {
+        val (a, b, ports) = startPair()
+        val portA = ports.first
+        val urlA = "http://127.0.0.1:$portA"
+        try {
+            assertEquals("http://127.0.0.1:$portA/web/", a.engine.browserUrl())
+
+            val index = httpGet("$urlA/web/")
+            assertEquals(200, index.statusCode())
+            assertTrue(index.headers().firstValue("Content-Type").orElse("").startsWith("text/html"))
+            val html = index.body().toString(Charsets.UTF_8)
+            assertTrue(html, html.contains("轻舟"))
+            assertTrue(html, html.contains("公共频道"))
+            assertTrue(html, html.contains("assets/app.css"))
+            assertTrue(html, html.contains("assets/app.js"))
+
+            val noSlash = httpGet("$urlA/web")
+            assertEquals(200, noSlash.statusCode())
+            assertTrue(noSlash.body().toString(Charsets.UTF_8).contains("轻舟"))
+
+            val css = httpGet("$urlA/web/assets/app.css")
+            assertEquals(200, css.statusCode())
+            assertTrue(css.headers().firstValue("Content-Type").orElse("").startsWith("text/css"))
+            assertTrue(css.body().toString(Charsets.UTF_8).contains("#fff1f5"))
+
+            val js = httpGet("$urlA/web/assets/app.js")
+            assertEquals(200, js.statusCode())
+            assertTrue(js.headers().firstValue("Content-Type").orElse("").startsWith("text/javascript"))
+            val script = js.body().toString(Charsets.UTF_8)
+            assertTrue(script.contains("/api/v1/public/files"))
+            assertTrue(script.contains("fileId"))
+
+            val svg = httpGet("$urlA/web/assets/logo.svg")
+            assertEquals(200, svg.statusCode())
+            assertEquals("image/svg+xml", svg.headers().firstValue("Content-Type").orElse(""))
+            assertTrue(svg.body().toString(Charsets.UTF_8).contains("轻舟"))
+
+            val icon = httpGet("$urlA/web/assets/apple-touch-icon.png")
+            assertEquals(200, icon.statusCode())
+            assertEquals("image/png", icon.headers().firstValue("Content-Type").orElse(""))
+            assertTrue(icon.body().size > 500)
+            assertEquals("nosniff", icon.headers().firstValue("X-Content-Type-Options").orElse(""))
+            assertEquals("no-store", icon.headers().firstValue("Cache-Control").orElse(""))
+
+            assertEquals(404, httpGet("$urlA/web/does-not-exist.html").statusCode())
+            assertEquals(404, httpGet("$urlA/web/%2e%2e/secret.txt").statusCode())
+            assertEquals(404, httpGet("$urlA/web/assets/").statusCode())
+
+            // Unsupported methods still receive the JSON error envelope.
+            val postWeb = httpPost("$urlA/web/", "{}")
+            assertEquals(404, postWeb.statusCode())
+        } finally {
+            shutdown(a, b)
+        }
+    }
+
+    @Test
+    fun webAndPublicEndpointsRejectSourcesOutsideAllowedSubnets() = runBlocking {
+        val store = MemoryReceiveStore()
+        val engine = QingzhouEngine(
+            localDevice = LocalDevice(UUID.randomUUID().toString(), "Denied", DevicePlatform.ANDROID),
+            receiveStore = store,
+            networkEnvironment = loopbackEnvironment(),
+            config = BackendConfig(),
+            discovery = FakeDiscovery(),
+            accessPolicyOverride = RemoteAccessPolicy { false }
+        )
+        engine.startForeground()
+        try {
+            assertEquals(ServiceState.ONLINE, engine.status.value.state)
+            val source = BytesSource("file.txt", data = ByteArray(100) { 1 })
+            val published = engine.publish(source, FileVisibility.PUBLIC)
+            val port = engine.status.value.httpPort!!
+            val web = httpGet("http://127.0.0.1:$port/web/")
+            assertEquals(403, web.statusCode())
+            assertTrue(web.body().toString(Charsets.UTF_8).contains("仅允许同一局域网设备访问"))
+            val asset = httpGet("http://127.0.0.1:$port/web/assets/app.css")
+            assertEquals(403, asset.statusCode())
+            val list = httpGet("http://127.0.0.1:$port/api/v1/public/files")
+            assertEquals(403, list.statusCode())
+            assertEquals("LAN_ACCESS_DENIED", jsonField(list.body().toString(Charsets.UTF_8), "code"))
+            val content = httpGet("http://127.0.0.1:$port/api/v1/public/files/${published.fileId}/content")
+            assertEquals(403, content.statusCode())
+            assertEquals(0, source.openCount.get())
+        } finally {
+            engine.shutdown()
+        }
+    }
+}

@@ -1,0 +1,728 @@
+<Window x:Class="Qingzhou.Windows.Presentation.Wpf.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="轻舟" Width="1120" Height="760" MinWidth="1040" MinHeight="640"
+        Icon="pack://application:,,,/Assets/qingzhou.png"
+        WindowStartupLocation="CenterScreen"
+        WindowStyle="None" ResizeMode="CanResize" AllowsTransparency="True"
+        Background="Transparent"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        UseLayoutRounding="True" SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Ideal"
+        AllowDrop="True" DragEnter="Window_DragEnter" DragLeave="Window_DragLeave"
+        DragOver="Window_DragOver" Drop="Window_Drop"
+        Loaded="Window_Loaded" Closed="Window_Closed"
+        StateChanged="Window_StateChanged" PreviewKeyDown="Window_PreviewKeyDown">
+
+    <Window.Resources>
+        <Style x:Key="SettingsMenu" TargetType="RadioButton">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Row" Background="Transparent" CornerRadius="10" Padding="14,12" Margin="0,0,0,5" Cursor="Hand">
+                            <ContentPresenter />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource HoverOverlayBrush}" /></Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Row" Property="Background" Value="{DynamicResource SurfaceBrush}" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <!-- 自绘圆角主面板：白色/黑色纯色底 + 18 圆角；自定义背景以半透明层叠加 -->
+    <Border x:Name="WindowRootBorder" Background="{DynamicResource WindowBackgroundBrush}"
+            BorderBrush="{DynamicResource BorderSoftBrush}" BorderThickness="1" CornerRadius="18" Margin="8"
+            SizeChanged="WindowRootBorder_SizeChanged">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="22" ShadowDepth="4" Direction="270" Opacity="0.16" Color="#000000" />
+        </Border.Effect>
+        <Grid>
+            <!-- 自定义背景层（图片 + 透明度，圆角裁剪，不拦截鼠标） -->
+            <Border x:Name="BackgroundClipBorder" IsHitTestVisible="False" ClipToBounds="True">
+                <Image x:Name="CustomBackgroundImage" Stretch="UniformToFill" Opacity="0.35" />
+            </Border>
+
+            <Grid x:Name="RootGrid" Background="Transparent">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="56" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="44" />
+                </Grid.RowDefinitions>
+
+                <!-- ===================== 自定义标题栏（可拖动） ===================== -->
+                <Grid Grid.Row="0" Background="Transparent" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="44,0,0,0">
+                        <Image Source="pack://application:,,,/Assets/qingzhou.png" Width="30" Height="30" RenderOptions.BitmapScalingMode="HighQuality" />
+                        <TextBlock Text="轻舟" FontSize="19" FontWeight="Bold" Margin="10,0,0,0" VerticalAlignment="Center" />
+                        <TextBlock Text="局域网互传" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="10,0,0,1" VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,36,0">
+                        <Border x:Name="StatusPill" Padding="12,6" Background="Transparent" VerticalAlignment="Center" Margin="0,0,10,0"
+                                Cursor="Hand" MouseLeftButtonDown="StatusPill_Click" ToolTip="点击停止发现设备">
+                            <StackPanel Orientation="Horizontal">
+                                <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
+                                <TextBlock x:Name="StatusText" Text="正在发现设备..." Width="96" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource AccentSoftTextBrush}" Margin="6,0,0,0" />
+                            </StackPanel>
+                        </Border>
+                        <Button x:Name="CopyLinkButton" Style="{StaticResource PillSecondaryButton}" Height="32" Padding="14,0" FontSize="12"
+                                Click="CopyLinkButton_Click" ToolTip="复制浏览器公共频道链接（仅当前局域网可用）">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE71B;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" />
+                                <TextBlock Text="复制链接" FontSize="12" Margin="6,0,0,0" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                        <ToggleButton x:Name="TopmostButton" Style="{StaticResource CaptionToggleStyle}"
+                                      Click="TopmostButton_Click" ToolTip="窗口置顶" Margin="10,0,0,0">
+                            <TextBlock Text="&#xE718;" RenderTransformOrigin="0.5,0.5">
+                                <TextBlock.RenderTransform>
+                                    <RotateTransform Angle="270" />
+                                </TextBlock.RenderTransform>
+                            </TextBlock>
+                        </ToggleButton>
+                        <Button x:Name="MinimizeButton" Style="{StaticResource CaptionButtonStyle}" Content="&#xE921;" Click="MinimizeButton_Click"
+                                ToolTip="最小化" />
+                        <Button x:Name="MaximizeButton" Style="{StaticResource CaptionButtonStyle}" Content="&#xE922;" Click="MaximizeButton_Click"
+                                ToolTip="最大化" />
+                        <Button x:Name="CloseButton" Style="{StaticResource CaptionCloseButtonStyle}" Content="&#xE8BB;" Click="CloseButton_Click"
+                                ToolTip="关闭" />
+                    </StackPanel>
+                </Grid>
+
+                <!-- ===================== 主体：统一 16 间距规整网格 ===================== -->
+                <Grid Grid.Row="1" Margin="44,4,44,14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="16" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="76" />
+                        <RowDefinition Height="16" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="16" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <!-- 拖放投放卡片：整行，整张卡片点击选择文件 -->
+                    <Border x:Name="DropZoneBorder" Grid.Row="0" Grid.ColumnSpan="3" Style="{StaticResource CardBorderStyle}" Padding="14,12"
+                            Cursor="Hand" MouseLeftButtonUp="DropZoneBorder_Click">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Border Style="{StaticResource IconTileStyle}">
+                                <TextBlock Style="{StaticResource IconGlyphStyle}" Text="&#xE898;" />
+                            </Border>
+                            <StackPanel Grid.Column="1" Margin="12,0,10,0" VerticalAlignment="Center">
+                                <TextBlock Text="拖放文件到这里，或点击整张卡片选择文件" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="支持文件或文件夹，只登记引用，不复制不移动" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                            <Button x:Name="SelectFilesButton" Grid.Column="2" Content="选择文件" Style="{StaticResource PillPrimaryButton}"
+                                    Height="36" Padding="18,0" VerticalAlignment="Center" Click="SelectFiles_Click" />
+                        </Grid>
+                    </Border>
+
+                    <!-- 已发布：左列（整面板可选文件 + 多选批量处理） -->
+                    <Border x:Name="PublishedPanelBorder" Grid.Row="2" Grid.Column="0" Style="{StaticResource CardBorderStyle}" Padding="12"
+                            Cursor="Hand" MouseLeftButtonUp="PublishedPanel_Click">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="32" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Grid Grid.Row="0" Margin="4,0,4,6">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="已发布" FontSize="16" FontWeight="SemiBold" />
+                                    <Border x:Name="PublishedCountBadge" CornerRadius="10" Background="{DynamicResource SurfaceSoftBrush}" Height="20" Padding="8,0" Margin="8,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock x:Name="PublishedCountText" Text="0" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                    </Border>
+                                    <Button Content="选择文件" Style="{StaticResource PillGhostButton}" Height="28" Padding="10,0" FontSize="11.5"
+                                            Click="SelectFiles_Click" Margin="6,0,0,0" ToolTip="点击面板任意空白处也可选择文件" />
+                                </StackPanel>
+                                <CheckBox x:Name="SelectAllPublishedCheckBox" Style="{StaticResource SelectCheckBoxStyle}"
+                                          Content="全选" FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                          Click="SelectAllPublished_Click" />
+                            </Grid>
+                            <Border x:Name="PublishedBatchBar" Grid.Row="1" Background="{DynamicResource SurfaceSoftBrush}" CornerRadius="12"
+                                    Padding="8,6" Margin="0,0,0,8" Visibility="Collapsed">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
+                                    <TextBlock x:Name="PublishedSelectionText" Text="已选 0 项" FontSize="11.5" FontWeight="SemiBold"
+                                               VerticalAlignment="Center" Margin="4,0,8,0" />
+                                    <Button Content="公开" Style="{StaticResource PillNeutralButton}" Height="28" Padding="10,0" FontSize="11.5" Click="BatchPublishPublic_Click" Margin="0,0,5,0" />
+                                    <Button Content="设私有" Style="{StaticResource PillNeutralButton}" Height="28" Padding="10,0" FontSize="11.5" Click="BatchPublishPrivate_Click" Margin="0,0,5,0" />
+                                    <Button Content="发送通知" Style="{StaticResource PillNeutralButton}" Height="28" Padding="10,0" FontSize="11.5" Click="BatchSendOffer_Click" Margin="0,0,5,0" />
+                                    <Button Content="移除" Style="{StaticResource PillOutlineButton}" Height="28" Padding="10,0" FontSize="11.5" Click="BatchRemovePublished_Click" />
+                                </StackPanel>
+                            </Border>
+                            <Grid Grid.Row="2">
+                                <ScrollViewer x:Name="PublishedScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                    <ItemsControl x:Name="PublishedFilesList">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Style="{StaticResource ListRowStyle}">
+                                                    <StackPanel>
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <CheckBox Style="{StaticResource SelectCheckBoxStyle}" IsChecked="{Binding IsSelected, Mode=OneWay}"
+                                                                      Click="PublishedItemSelect_Click" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                            <Border Grid.Column="1" Style="{StaticResource IconTileStyle}">
+                                                                <TextBlock Style="{StaticResource IconGlyphStyle}" Text="{Binding Glyph}" />
+                                                            </Border>
+                                                            <StackPanel Grid.Column="2" Margin="10,0,8,0" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                                                <TextBlock Text="{Binding MetaText}" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
+                                                            <ToggleButton Grid.Column="3" Style="{StaticResource CapsuleSwitchStyle}" IsChecked="{Binding IsPublic, Mode=OneWay}"
+                                                                          Click="VisibilityToggle_Click" VerticalAlignment="Center" Margin="0,0,2,0"
+                                                                          ToolTip="打开后文件进入公共频道，可通过浏览器访问" />
+                                                        </Grid>
+                                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
+                                                            <Button Content="复制链接" Style="{StaticResource PillGhostButton}" Height="30" Padding="12,0" FontSize="12"
+                                                                    Click="CopyLocalFileLink_Click" Visibility="{Binding CopyLinkVisibility}" Margin="0,0,2,0" />
+                                                            <Button Content="移除" Style="{StaticResource PillGhostButton}" Height="30" Padding="12,0" FontSize="12"
+                                                                    Click="RemoveFile_Click" />
+                                                        </StackPanel>
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                                <StackPanel x:Name="PublishedEmptyPanel" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="20">
+                                    <Border Style="{StaticResource IconTileStyle}" Width="48" Height="48" HorizontalAlignment="Center">
+                                        <TextBlock Style="{StaticResource IconGlyphStyle}" Text="&#xE7C3;" FontSize="20" />
+                                    </Border>
+                                    <TextBlock Text="还没有发布文件" FontSize="15" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,12,0,0" />
+                                    <TextBlock Text="拖入文件或点击本面板任意空白处选择文件；源文件不会被复制或移动。" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"
+                                               TextWrapping="Wrap" TextAlignment="Center" MaxWidth="270" Margin="0,6,0,0" />
+                                </StackPanel>
+                            </Grid>
+                        </Grid>
+                    </Border>
+
+                    <!-- 附近设备：右列（点击任意空白发出涟漪并主动查找一次） -->
+                    <Border x:Name="NearbyPanelBorder" Grid.Row="2" Grid.Column="2" Style="{StaticResource CardBorderStyle}" Padding="12"
+                            Cursor="Arrow" MouseLeftButtonUp="NearbyPanel_Click">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="32" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Canvas x:Name="DevicesRippleLayer" Grid.RowSpan="2" Panel.ZIndex="1" IsHitTestVisible="False" ClipToBounds="True" />
+                            <Grid Grid.Row="0" Margin="4,0,4,6">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="附近设备" FontSize="16" FontWeight="SemiBold" />
+                                    <Border x:Name="DevicesCountBadge" CornerRadius="10" Background="{DynamicResource SurfaceSoftBrush}" Height="20" Padding="8,0" Margin="8,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock x:Name="DevicesCountText" Text="0" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock x:Name="DiscoveryHint" Text="自动发现中" FontSize="11.5" Foreground="{DynamicResource TextTertiaryBrush}"
+                                           HorizontalAlignment="Right" VerticalAlignment="Center" />
+                            </Grid>
+                            <Grid Grid.Row="1">
+                                <ScrollViewer x:Name="DevicesScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                    <ItemsControl x:Name="DevicesList">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Style="{StaticResource ListRowStyle}">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <Border Style="{StaticResource IconTileStyle}">
+                                                            <TextBlock Style="{StaticResource IconGlyphStyle}" Text="{Binding Glyph}" />
+                                                        </Border>
+                                                        <StackPanel Grid.Column="1" Margin="10,0,8,0" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                                            <TextBlock Text="{Binding MetaText}" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
+                                                        </StackPanel>
+                                                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                                            <Button Content="查看文件" Style="{StaticResource PillNeutralButton}" Height="32" Padding="12,0" FontSize="12" Click="ViewDevice_Click" Margin="0,0,6,0" />
+                                                            <Button Content="发送通知" Style="{StaticResource PillSecondaryButton}" Height="32" Padding="12,0" FontSize="12" Click="SendOffer_Click" />
+                                                        </StackPanel>
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                                <StackPanel x:Name="DevicesEmptyPanel" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="16,8">
+                                    <Border Style="{StaticResource IconTileStyle}" HorizontalAlignment="Center">
+                                        <TextBlock Style="{StaticResource IconGlyphStyle}" Text="&#xE7F4;" />
+                                    </Border>
+                                    <TextBlock x:Name="DiscoveryEmpty" Text="正在发现附近设备…" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,10,0,0" />
+                                    <TextBlock x:Name="DiscoveryHelp" Text="请确认对方已打开轻舟并处于同一局域网" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}"
+                                               TextWrapping="Wrap" TextAlignment="Center" MaxWidth="290" Margin="0,5,0,0" />
+                                </StackPanel>
+                                
+
+                            </Grid>
+                        </Grid>
+                    </Border>
+
+                    <!-- 公共频道：整行（整面板可选文件直接公开 + 多选批量处理） -->
+                    <Border x:Name="PublicPanelBorder" Grid.Row="4" Grid.ColumnSpan="3" Style="{StaticResource CardBorderStyle}" Padding="12"
+                            Cursor="Hand" MouseLeftButtonUp="PublicPanel_Click">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="32" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Grid Grid.Row="0" Margin="4,0,4,6">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="公共频道" FontSize="16" FontWeight="SemiBold" />
+                                    <Border x:Name="PublicCountBadge" CornerRadius="10" Background="{DynamicResource SurfaceSoftBrush}" Height="20" Padding="8,0" Margin="8,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock x:Name="PublicCountText" Text="0" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                    </Border>
+                                    <Button Content="选择文件" Style="{StaticResource PillGhostButton}" Height="28" Padding="10,0" FontSize="11.5"
+                                            Click="SelectPublicFiles_Click" Margin="6,0,0,0" ToolTip="选择文件后直接公开到公共频道" />
+                                    <TextBlock Text="本机与附近设备的公开文件" FontSize="11.5" Foreground="{DynamicResource TextTertiaryBrush}" Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <CheckBox x:Name="SelectAllPublicCheckBox" Style="{StaticResource SelectCheckBoxStyle}"
+                                          Content="全选" FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                          Click="SelectAllPublic_Click" />
+                            </Grid>
+                            <Border x:Name="PublicBatchBar" Grid.Row="1" Background="{DynamicResource SurfaceSoftBrush}" CornerRadius="12"
+                                    Padding="8,6" Margin="0,0,0,8" Visibility="Collapsed">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
+                                    <TextBlock x:Name="PublicSelectionText" Text="已选 0 项" FontSize="11.5" FontWeight="SemiBold"
+                                               VerticalAlignment="Center" Margin="4,0,8,0" />
+                                    <Button Content="批量下载" Style="{StaticResource PillNeutralButton}" Height="28" Padding="12,0" FontSize="11.5" Click="BatchDownloadPublic_Click" />
+                                </StackPanel>
+                            </Border>
+                            <Grid Grid.Row="2">
+                                <ScrollViewer x:Name="PublicScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                    <ItemsControl x:Name="PublicChannelList">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Style="{StaticResource ListRowStyle}">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <CheckBox Style="{StaticResource SelectCheckBoxStyle}" IsChecked="{Binding IsSelected, Mode=OneWay}"
+                                                                  Click="PublicItemSelect_Click" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                        <Border Grid.Column="1" Style="{StaticResource IconTileStyle}">
+                                                            <TextBlock Style="{StaticResource IconGlyphStyle}" Text="{Binding Glyph}" />
+                                                        </Border>
+                                                        <StackPanel Grid.Column="2" Margin="10,0,8,0" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                                            <TextBlock Text="{Binding MetaText}" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
+                                                        </StackPanel>
+                                                        <Button Grid.Column="3" Content="{Binding ActionText}" Style="{StaticResource PillSecondaryButton}" Height="32" Padding="12,0" FontSize="12"
+                                                                Click="PublicItemAction_Click" VerticalAlignment="Center" />
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                                <StackPanel x:Name="PublicEmptyPanel" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="20,14">
+                                    <Border Style="{StaticResource IconTileStyle}" Width="48" Height="48" HorizontalAlignment="Center">
+                                        <TextBlock Style="{StaticResource IconGlyphStyle}" Text="&#xE774;" FontSize="20" />
+                                    </Border>
+                                    <TextBlock Text="公共频道暂时空着" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,10,0,0" />
+                                    <TextBlock Text="点击本面板或「选择文件」可直接公开文件；附近设备与浏览器上传的文件也会显示在这里。" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}"
+                                               TextWrapping="Wrap" TextAlignment="Center" MaxWidth="290" Margin="0,5,0,0" />
+                                </StackPanel>
+                            </Grid>
+                        </Grid>
+                    </Border>
+                </Grid>
+
+                <!-- ===================== 传输坞 ===================== -->
+                <Border x:Name="TransferDock" Grid.Row="2" Style="{StaticResource CardBorderStyle}" Margin="20,0,20,14" Padding="12,10" Visibility="Collapsed">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Border x:Name="TransferIconTile" Style="{StaticResource IconTileStyle}">
+                            <TextBlock x:Name="TransferIcon" Style="{StaticResource IconGlyphStyle}" Text="&#xE896;" />
+                        </Border>
+                        <StackPanel Grid.Column="1" Margin="12,0,12,0" VerticalAlignment="Center">
+                            <Grid>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock x:Name="TransferStatusText" Text="正在接收" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource AccentSoftTextBrush}" />
+                                    <TextBlock x:Name="TransferPeerText" Text="" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="8,0,0,0" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <TextBlock x:Name="TransferSpeedText" Text="" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Right" />
+                            </Grid>
+                            <TextBlock x:Name="TransferFileText" Text="" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,3,0,6" />
+                            <ProgressBar x:Name="TransferProgressBar" Minimum="0" Maximum="100" Value="0" Height="7" />
+                            <TextBlock x:Name="TransferBytesText" Text="" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,5,0,0" />
+                        </StackPanel>
+                        <Button x:Name="CancelTransferButton" Grid.Column="2" Content="取消" Style="{StaticResource PillOutlineButton}" Height="34" Padding="16,0" FontSize="12"
+                                VerticalAlignment="Center" Click="CancelTransferButton_Click" />
+                    </Grid>
+                </Border>
+
+                <!-- 设置与版本号 -->
+                <Grid Grid.Row="3" Margin="44,0,44,4">
+
+                    <Button x:Name="SettingsButton" Style="{StaticResource IconOnlyButtonStyle}"
+                            HorizontalAlignment="Left" VerticalAlignment="Center" Click="SettingsButton_Click" ToolTip="设置">
+                        <TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="16" />
+                    </Button>
+                    <TextBlock Text="V0.1.5" FontSize="10.5" Foreground="{DynamicResource TextTertiaryBrush}"
+                               HorizontalAlignment="Right" VerticalAlignment="Center" />
+                </Grid>
+
+                <!-- 设置 -->
+                <Grid x:Name="SettingsLayer" Grid.RowSpan="4" Visibility="Collapsed" Panel.ZIndex="60">
+                    <Border Background="{DynamicResource ScrimBrush}" MouseLeftButtonDown="SettingsScrim_MouseLeftButtonDown" />
+                    <Border Style="{StaticResource ModalCardStyle}" Height="556"
+                            Width="820" MaxWidth="980" MaxHeight="580"
+                            HorizontalAlignment="Center" VerticalAlignment="Center" Padding="22,20">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Grid Margin="0,0,0,16">
+                                <TextBlock Text="设置" FontSize="22" FontWeight="Bold" VerticalAlignment="Center" />
+                                <Button Content="返回" Style="{StaticResource PillSecondaryButton}" Height="34" Padding="16,0"
+                                        HorizontalAlignment="Right" Click="CloseSettings_Click" />
+                            </Grid>
+
+                            <Grid Grid.Row="1">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="164" />
+                                    <ColumnDefinition Width="16" />
+                                    <ColumnDefinition />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel>
+                                    <RadioButton GroupName="SettingsPages" Style="{StaticResource SettingsMenu}" Content="外观" Tag="0" Click="SettingsPage_Click" IsChecked="True" />
+                                    <RadioButton GroupName="SettingsPages" Style="{StaticResource SettingsMenu}" Content="历史下载文件" Tag="1" Click="SettingsPage_Click" />
+                                    <RadioButton GroupName="SettingsPages" Style="{StaticResource SettingsMenu}" Content="应用安全管理" Tag="2" Click="SettingsPage_Click" />
+                                    <RadioButton GroupName="SettingsPages" Style="{StaticResource SettingsMenu}" Content="关于" Tag="3" Click="SettingsPage_Click" />
+                                </StackPanel>
+                                <ScrollViewer x:Name="AppearancePage" Grid.Column="2" VerticalScrollBarVisibility="Auto"
+                                              HorizontalScrollBarVisibility="Disabled" VerticalContentAlignment="Center">
+                                    <Border Style="{StaticResource CardBorderStyle}" Padding="20">
+                                        <StackPanel HorizontalAlignment="Center" TextBlock.TextAlignment="Center">
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                                <ToggleButton x:Name="ThemeSystemButton" Content="跟随系统" Style="{StaticResource SegmentButtonStyle}" Click="AppearanceMode_Click" />
+                                                <ToggleButton x:Name="ThemeLightButton" Content="浅色" Style="{StaticResource SegmentButtonStyle}" Click="AppearanceMode_Click" Margin="10,0" />
+                                                <ToggleButton x:Name="ThemeDarkButton" Content="深色" Style="{StaticResource SegmentButtonStyle}" Click="AppearanceMode_Click" />
+                                            </StackPanel>
+                                            <Border Width="320" Height="210" Margin="0,20,0,10" CornerRadius="12"
+                                                    BorderThickness="1" BorderBrush="{DynamicResource BorderSoftBrush}"
+                                                    Background="{DynamicResource WindowBackgroundBrush}">
+                                                <Grid ClipToBounds="True">
+                                                    <Image Source="{Binding Source, ElementName=CustomBackgroundImage}"
+                                                           Opacity="{Binding Opacity, ElementName=CustomBackgroundImage}"
+                                                           Stretch="UniformToFill" Margin="6" />
+                                                    <TextBlock x:Name="DefaultPreview" Text="默认背景" VerticalAlignment="Center"
+                                                               Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                </Grid>
+                                            </Border>
+                                            <TextBlock x:Name="BackgroundPathText" FontSize="12" MaxWidth="400"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,16,0,0">
+                                                <Button Content="选择背景图片" Style="{StaticResource PillPrimaryButton}" Height="36" Padding="16,0"
+                                                        Click="ChooseBackground_Click" />
+                                                <Button Content="恢复默认" Style="{StaticResource PillOutlineButton}" Height="36" Padding="16,0"
+                                                        Click="ResetBackground_Click" Margin="12,0,0,0" />
+                                            </StackPanel>
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,20,0,8">
+                                                <TextBlock Text="背景与卡片透明度" FontSize="13" FontWeight="SemiBold" />
+                                                <TextBlock x:Name="BackgroundOpacityText" Text="35%" FontSize="13" Margin="10,0,0,0"
+                                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                                            </StackPanel>
+                                            <Slider x:Name="BackgroundOpacitySlider" Style="{StaticResource OpacitySliderStyle}"
+                                                    Width="320" Value="35" ValueChanged="BackgroundOpacitySlider_ValueChanged" />
+                                        </StackPanel>
+                                    </Border>
+                                </ScrollViewer>
+                                <ScrollViewer x:Name="AboutPage" Grid.Column="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                                        <Border Style="{StaticResource CardBorderStyle}" Padding="16">
+                                            <StackPanel>
+                                                <TextBlock Text="关于" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,12" />
+                                                <Grid Margin="0,0,0,10">
+                                                    <TextBlock Text="版本号" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                    <TextBlock Text="V0.1.5" FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Right" />
+                                                </Grid>
+                                                <Grid Margin="0,0,0,10">
+                                                    <TextBlock Text="作者" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                    <TextBlock Text="南黎之风" FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Right" />
+                                                </Grid>
+                                                <Grid>
+                                                    <TextBlock Text="网址" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                    <TextBlock HorizontalAlignment="Right">
+                                                        <Hyperlink NavigateUri="https://notos.space" RequestNavigate="AboutLink_RequestNavigate">
+                                                            <TextBlock Text="https://notos.space" FontSize="13" FontWeight="SemiBold" />
+                                                        </Hyperlink>
+                                                    </TextBlock>
+                                                </Grid>
+                                            </StackPanel>
+                                        </Border>
+
+                                </ScrollViewer>
+                                <ScrollViewer x:Name="SecurityPage" Grid.Column="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                                    <Border Style="{StaticResource CardBorderStyle}" Padding="18">
+                                        <StackPanel TextBlock.FontSize="13" >
+                                            <TextBlock Text="磁盘写入目录" FontSize="16" FontWeight="SemiBold" />
+                                            <ItemsControl x:Name="WriteLocations" Margin="0,8,0,16">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <StackPanel Margin="0,4">
+                                                            <TextBlock Text="{Binding Purpose}" TextWrapping="Wrap" />
+                                                            <TextBlock TextWrapping="Wrap">
+                                                                <Hyperlink Click="OpenDirectory_Click" Foreground="{DynamicResource AccentSoftTextBrush}">
+                                                                    <Run Text="{Binding Path, Mode=OneWay}" />
+                                                                </Hyperlink>
+                                                            </TextBlock>
+                                                        </StackPanel>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                            <TextBlock Text="操作系统与网络" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                            <TextBlock TextWrapping="Wrap" Text="运行时读取系统主题，设置窗口圆角与置顶。复制链接时写入剪贴板。点击目录、历史文件或官网时调用资源管理器或浏览器。" />
+                                            <TextBlock TextWrapping="Wrap" Margin="0,8" Text="局域网发现使用 UDP 45870，文件与网页服务使用 TCP 45871。暂停发现后，已知链接仍可访问。浏览器上传会保存文件并发布到公共频道。" />
+                                            <TextBlock TextWrapping="Wrap" Text="安装版在当前用户下登记卸载入口、创建开始菜单快捷方式。桌面快捷方式和文件、文件夹右键发送为可选项。安装器可能在系统临时目录解包。" />
+                                            <TextBlock TextWrapping="Wrap" Margin="0,8,0,0" Text="右键注册位于 HKCU\Software\Classes 下的 * 和 Directory 的 shell\QingzhouSend。卸载会自动结束正在运行的轻舟，并清理程序目录、快捷方式、右键注册、卸载入口与外观设置；已下载的文件会保留。系统可能记录近期文件和防火墙授权。" />
+                                        </StackPanel>
+                                    </Border>
+                                </ScrollViewer>
+                                <Border x:Name="HistoryPage" Visibility="Collapsed" Grid.Column="2" Style="{StaticResource CardBorderStyle}" Padding="16">
+                                    <Grid>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="*" />
+                                        </Grid.RowDefinitions>
+                                        <Grid Margin="0,0,0,10">
+                                            <TextBlock Text="历史下载文件" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="DownloadHistoryCountText" Text="0 个文件" FontSize="11.5"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        </Grid>
+                                        <Grid Grid.Row="1">
+                                            <ScrollViewer x:Name="DownloadHistoryScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                                <ItemsControl x:Name="DownloadHistoryList">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Border Style="{StaticResource ListRowStyle}" Cursor="Hand"
+                                                                    MouseLeftButtonUp="DownloadHistoryItem_Click" ToolTip="{Binding FullPath}">
+                                                                <Grid>
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                        <ColumnDefinition Width="*" />
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <Border Style="{StaticResource IconTileStyle}" Width="34" Height="34" CornerRadius="10">
+                                                                        <TextBlock Style="{StaticResource IconGlyphStyle}" Text="&#xE7C3;" FontSize="14" />
+                                                                    </Border>
+                                                                    <StackPanel Grid.Column="1" Margin="10,0,8,0" VerticalAlignment="Center">
+                                                                        <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                                        <TextBlock Text="{Binding MetaText}" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
+                                                                    </StackPanel>
+                                                                    <TextBlock Grid.Column="2" Text="&#xE8A7;" FontFamily="Segoe MDL2 Assets" FontSize="13"
+                                                                               Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                                                </Grid>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </ScrollViewer>
+                                            <StackPanel x:Name="DownloadHistoryEmptyPanel" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="16">
+                                                <Border Style="{StaticResource IconTileStyle}" HorizontalAlignment="Center">
+                                                    <TextBlock Style="{StaticResource IconGlyphStyle}" Text="&#xE896;" />
+                                                </Border>
+                                                <TextBlock Text="还没有下载记录" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,10,0,0" />
+                                                <TextBlock Text="接收或下载的文件会保存在 Downloads/轻舟，点击即可打开所在位置。" FontSize="11.5"
+                                                           Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" TextAlignment="Center"
+                                                           MaxWidth="250" Margin="0,6,0,0" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </Grid>
+                                </Border>
+                            </Grid>
+                        </Grid>
+                    </Border>
+                </Grid>
+
+                <!-- ===================== 弹层（接收邀请 / 对方文件 / 选择文件发送） ===================== -->
+                <Grid x:Name="ModalLayer" Grid.RowSpan="4" Visibility="Collapsed" Panel.ZIndex="50">
+                    <Border x:Name="ModalScrim" Background="{DynamicResource ScrimBrush}" MouseLeftButtonDown="ModalScrim_MouseLeftButtonDown" />
+                    <Border x:Name="ModalCard" Style="{StaticResource ModalCardStyle}" Width="480" MaxHeight="560" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24,22">
+                        <Grid>
+                            <!-- 接收邀请 -->
+                            <StackPanel x:Name="OfferPanel" Visibility="Collapsed">
+                                <Border Style="{StaticResource IconTileStyle}" Width="48" Height="48" HorizontalAlignment="Center">
+                                    <TextBlock Style="{StaticResource IconGlyphStyle}" Text="&#xE896;" FontSize="20" />
+                                </Border>
+                                <TextBlock Text="收到接收邀请" FontSize="19" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,14,0,0" />
+                                <TextBlock x:Name="OfferSenderText" Text="" FontSize="12.5" Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Center" Margin="0,6,0,0" />
+                                <Border Style="{StaticResource ListRowStyle}" Margin="0,16,0,0" Padding="10,8">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Border Style="{StaticResource IconTileStyle}">
+                                            <TextBlock x:Name="OfferFileGlyph" Style="{StaticResource IconGlyphStyle}" Text="&#xE7C3;" />
+                                        </Border>
+                                        <StackPanel Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
+                                            <TextBlock x:Name="OfferFileName" Text="" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock x:Name="OfferFileSize" Text="" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                                <TextBlock Text="点击「接收」后才会开始传输，文件将保存到 Downloads/轻舟。" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,12,0,0" />
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
+                                    <Button Content="拒绝" Style="{StaticResource PillOutlineButton}" Width="120" Height="40" Click="RejectOffer_Click" Margin="0,0,10,0" />
+                                    <Button Content="接收" Style="{StaticResource PillPrimaryButton}" Width="120" Height="40" Click="AcceptOffer_Click" />
+                                </StackPanel>
+                            </StackPanel>
+
+                            <!-- 对方设备文件列表（多选批量下载） -->
+                            <StackPanel x:Name="DeviceFilesPanel" Visibility="Collapsed">
+                                <Grid Margin="0,0,0,14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border x:Name="DeviceFilesBadge" Style="{StaticResource IconTileStyle}">
+                                        <TextBlock x:Name="DeviceFilesGlyph" Style="{StaticResource IconGlyphStyle}" Text="&#xE7F4;" />
+                                    </Border>
+                                    <StackPanel Grid.Column="1" Margin="10,0,8,0" VerticalAlignment="Center">
+                                        <TextBlock x:Name="DeviceFilesTitle" Text="" FontSize="16" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Text="对方当前发布的文件" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" />
+                                    </StackPanel>
+                                    <Button Grid.Column="2" Style="{StaticResource CaptionButtonStyle}" Content="&#xE8BB;" Click="CloseDeviceFiles_Click" ToolTip="关闭" VerticalAlignment="Center" Width="36" Height="26" />
+                                </Grid>
+                                <Grid Margin="0,0,0,10">
+                                    <CheckBox x:Name="SelectAllDeviceFilesCheckBox" Style="{StaticResource SelectCheckBoxStyle}"
+                                              Content="全选" FontSize="11.5" Click="SelectAllDeviceFiles_Click" />
+                                    <Button Content="批量下载" Style="{StaticResource PillSecondaryButton}" Height="28" Padding="12,0" FontSize="11.5"
+                                            HorizontalAlignment="Right" Click="BatchDownloadDeviceFiles_Click" />
+                                </Grid>
+                                <TextBlock x:Name="DeviceFilesLoadingText" Text="正在获取文件列表…" FontSize="12.5" Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Center" Margin="0,28" />
+                                <TextBlock x:Name="DeviceFilesEmptyText" Text="对方暂未发布文件" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Center" Margin="0,28" Visibility="Collapsed" />
+                                <ScrollViewer x:Name="DeviceFilesScroll" MaxHeight="360" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Visibility="Collapsed">
+                                    <ItemsControl x:Name="DeviceFilesList">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Style="{StaticResource ListRowStyle}">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <CheckBox Style="{StaticResource SelectCheckBoxStyle}" IsChecked="{Binding IsSelected, Mode=OneWay}"
+                                                                  Click="DeviceFileSelect_Click" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                        <Border Grid.Column="1" Style="{StaticResource IconTileStyle}">
+                                                            <TextBlock Style="{StaticResource IconGlyphStyle}" Text="{Binding Glyph}" />
+                                                        </Border>
+                                                        <StackPanel Grid.Column="2" Margin="10,0,8,0" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                                            <TextBlock Text="{Binding SizeText}" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" />
+                                                        </StackPanel>
+                                                        <Button Grid.Column="3" Content="下载" Style="{StaticResource PillSecondaryButton}" Height="32" Padding="13,0" FontSize="12"
+                                                                Click="DownloadDeviceFile_Click" VerticalAlignment="Center" />
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </StackPanel>
+
+                            <!-- 发送通知：从本机已发布文件中选择一个或多个 -->
+                            <StackPanel x:Name="OfferPickerPanel" Visibility="Collapsed">
+                                <TextBlock Text="发送接收通知" FontSize="19" FontWeight="SemiBold" />
+                                <TextBlock x:Name="OfferPickerSubtitle" Text="" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                                <ScrollViewer MaxHeight="300" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,14,0,0">
+                                    <ItemsControl x:Name="OfferFileOptions">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <ToggleButton Style="{StaticResource OptionCapsuleToggleStyle}" IsChecked="{Binding IsSelected, Mode=OneWay}"
+                                                              Click="OfferOption_Click" Margin="0,0,0,7">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <Border Style="{StaticResource IconTileStyle}">
+                                                            <TextBlock Style="{StaticResource IconGlyphStyle}" Text="{Binding Glyph}" />
+                                                        </Border>
+                                                        <StackPanel Grid.Column="1" Margin="10,0,8,0" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                                            <TextBlock Text="{Binding SizeText}" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" />
+                                                        </StackPanel>
+                                                        <TextBlock Grid.Column="2" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="13" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center">
+                                                            <TextBlock.Style>
+                                                                <Style TargetType="TextBlock">
+                                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                                            <Setter Property="Visibility" Value="Visible" />
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </TextBlock.Style>
+                                                        </TextBlock>
+                                                    </Grid>
+                                                </ToggleButton>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+                                    <Button Content="取消" Style="{StaticResource PillOutlineButton}" Width="104" Height="40" Click="CloseOfferPicker_Click" Margin="0,0,10,0" />
+                                    <Button x:Name="SendOfferConfirmButton" Content="发送通知" Style="{StaticResource PillPrimaryButton}" Width="124" Height="40" Click="ConfirmSendOffer_Click" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                </Grid>
+
+                <!-- ===================== Toast 浮层（现代圆角矩形，不是全圆角） ===================== -->
+                <Border x:Name="ToastPanel" Grid.RowSpan="4" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="20,0,20,26"
+                        Background="{DynamicResource ToastBackgroundBrush}" CornerRadius="14" Padding="16,10" Visibility="Collapsed" Panel.ZIndex="70">
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="18" ShadowDepth="6" Direction="270" Opacity="0.25" Color="#000000" />
+                    </Border.Effect>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock x:Name="ToastText" Text="" Foreground="{DynamicResource ToastForegroundBrush}" FontSize="12.5" FontWeight="Medium" VerticalAlignment="Center" MaxWidth="520" TextTrimming="CharacterEllipsis" />
+                        <Button x:Name="ToastActionButton" Content="重试" Style="{StaticResource PillPrimaryButton}" Height="28" Padding="12,0" FontSize="11.5" Margin="12,0,0,0"
+                                Click="ToastAction_Click" Visibility="Collapsed" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Qingzhou</AssemblyName>
+    <RootNamespace>Qingzhou.Windows</RootNamespace>
+    <AssemblyTitle>轻舟</AssemblyTitle>
+    <Product>轻舟 · 局域网互传</Product>
+    <Version>0.1.5</Version>
+    <ApplicationIcon>Assets\qingzhou.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ApplicationDefinition Include="Presentation\Wpf\App.xaml" />
+    <Resource Include="Assets\qingzhou.png" />
+    <EmbeddedResource Include="..\..\web\index.html" LogicalName="web/index.html" />
+    <EmbeddedResource Include="..\..\web\assets\app.css" LogicalName="web/assets/app.css" />
+    <EmbeddedResource Include="..\..\web\assets\app.js" LogicalName="web/assets/app.js" />
+    <EmbeddedResource Include="..\..\web\assets\logo.svg" LogicalName="web/assets/logo.svg" />
+    <EmbeddedResource Include="..\..\web\assets\apple-touch-icon.png" LogicalName="web/assets/apple-touch-icon.png" />
+  </ItemGroup>
+</Project>
