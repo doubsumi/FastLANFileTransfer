@@ -1,5 +1,7 @@
 using System.IO;
 using System.Net;
+using System.Net.Http;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -18,16 +20,20 @@ public sealed class LocalHttpHost : IAsyncDisposable
     private readonly Guid deviceId;
     private readonly string deviceName;
     private readonly IFileStore fileStore;
+    private readonly WindowsPublicUploadStore publicUploadStore;
+    private static readonly HttpClient WebPeerClient = new() { Timeout = TimeSpan.FromSeconds(2.5) };
     private WebApplication? app;
     public int Port { get; }
 
-    public LocalHttpHost(int port, SessionState session, Guid deviceId, string deviceName, IFileStore? fileStore = null)
+    public LocalHttpHost(int port, SessionState session, Guid deviceId, string deviceName,
+        IFileStore? fileStore = null, WindowsPublicUploadStore? publicUploadStore = null)
     {
         Port = port;
         this.session = session;
         this.deviceId = deviceId;
         this.deviceName = deviceName;
         this.fileStore = fileStore ?? new WindowsFileStore();
+        this.publicUploadStore = publicUploadStore ?? new WindowsPublicUploadStore();
     }
 
     /// <summary>Browser public-channel URL on the primary private LAN address, or null when offline/unavailable.</summary>
@@ -47,6 +53,17 @@ public sealed class LocalHttpHost : IAsyncDisposable
             .UseUrls($"http://0.0.0.0:{Port}");
         app = builder.Build();
 
+        app.Use(async (context, next) =>
+        {
+            if (HttpMethods.IsGet(context.Request.Method) &&
+                (context.Request.Path.StartsWithSegments("/api/v1/public") ||
+                 context.Request.Path.StartsWithSegments("/api/v1/device")))
+            {
+                context.Response.Headers.AccessControlAllowOrigin = "*";
+            }
+            await next();
+        });
+
         app.MapGet("/api/v1/device", () => Results.Ok(new
         {
             protocolVersion = 1,
@@ -56,10 +73,19 @@ public sealed class LocalHttpHost : IAsyncDisposable
             appVersion = "0.1.5"
         }));
 
-        app.MapGet("/api/v1/files", () => FileListResult(session.PublishedFiles));
+        app.MapGet("/api/v1/files", () => FileListResult(
+            session.PublishedFiles.Select(file => new FileItem(file.FileId, file.Name, file.Size, file.ModifiedAt))));
 
         app.MapGet("/api/v1/public/files", () =>
-            FileListResult(session.PublishedFiles.Where(file => file.Visibility == FileVisibility.Public)));
+        {
+            var files = session.PublishedFiles
+                .Where(file => file.Visibility == FileVisibility.Public)
+                .Select(file => new FileItem(file.FileId, file.Name, file.Size, file.ModifiedAt))
+                .Concat(session.PublicUploads.Select(file => new FileItem(file.FileId, file.Name, file.Size, file.ModifiedAt)));
+            return FileListResult(files);
+        });
+
+        app.MapGet("/api/v1/web/files", (Delegate)HandleWebFilesAsync);
 
         app.MapGet("/api/v1/files/{fileId:guid}/content", (Guid fileId, HttpContext context) =>
             ServeFileAsync(context, fileId, publicEndpoint: false));
@@ -114,6 +140,71 @@ public sealed class LocalHttpHost : IAsyncDisposable
         }
     }
 
+    private sealed record PeerFile(string FileId, string Name, long? Size, DateTimeOffset? ModifiedAt);
+    private sealed record PeerFileEnvelope(PeerFile[]? Files);
+
+    /// <summary>
+    /// Browser-facing aggregated public channel: local public files (published + browser uploads)
+    /// plus the public lists of every online nearby device, fetched live with a short timeout.
+    /// Mirrors the desktop app's public-channel tab so the web page is not limited to local files.
+    /// The app-to-app endpoint `/api/v1/public/files` stays device-local.
+    /// </summary>
+    private async Task<IResult> HandleWebFilesAsync(HttpContext context)
+    {
+        var items = new List<object>();
+        foreach (var file in session.PublishedFiles.Where(file => file.Visibility == FileVisibility.Public))
+        {
+            items.Add(new
+            {
+                fileId = file.FileId.ToString(), name = file.Name, size = file.Size, modifiedAt = file.ModifiedAt,
+                deviceId = deviceId.ToString(), deviceName, platform = "windows", local = true,
+                downloadUrl = $"/api/v1/public/files/{file.FileId}/content"
+            });
+        }
+        foreach (var upload in session.PublicUploads)
+        {
+            items.Add(new
+            {
+                fileId = upload.FileId.ToString(), name = upload.Name, size = upload.Size, modifiedAt = upload.ModifiedAt,
+                deviceId = deviceId.ToString(), deviceName, platform = "windows", local = true,
+                downloadUrl = $"/api/v1/public/files/{upload.FileId}/content"
+            });
+        }
+
+        var devices = session.Devices.OrderBy(device => device.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        var tasks = devices.Select(async device =>
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+                timeout.CancelAfter(2500);
+                var url = $"http://{device.Address}:{device.HttpPort}/api/v1/public/files";
+                var envelope = await WebPeerClient.GetFromJsonAsync<PeerFileEnvelope>(url, timeout.Token);
+                return (device, files: envelope?.Files ?? []);
+            }
+            catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException or NotSupportedException or OperationCanceledException)
+            {
+                return (device, files: Array.Empty<PeerFile>());
+            }
+        }).ToArray();
+        var results = await Task.WhenAll(tasks);
+        foreach (var (device, files) in results)
+        {
+            foreach (var file in files)
+            {
+                if (string.IsNullOrWhiteSpace(file.FileId) || string.IsNullOrWhiteSpace(file.Name)) continue;
+                var platform = device.Platform == DevicePlatform.Windows ? "windows" : "android";
+                items.Add(new
+                {
+                    fileId = file.FileId, name = file.Name, size = file.Size, modifiedAt = file.ModifiedAt,
+                    deviceId = device.DeviceId.ToString(), deviceName = device.Name, platform, local = false,
+                    downloadUrl = $"http://{device.Address}:{device.HttpPort}/api/v1/public/files/{Uri.EscapeDataString(file.FileId)}/content"
+                });
+            }
+        }
+        return Results.Ok(new { files = items });
+    }
+
     private async Task<IResult> HandlePublicUploadAsync(HttpContext context)
     {
         var mediaType = context.Request.ContentType?.Split(';')[0].Trim();
@@ -146,7 +237,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
         string partPath;
         try
         {
-            partPath = await fileStore.CreatePartAsync(safeName, context.RequestAborted);
+            partPath = publicUploadStore.CreatePartPath();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -177,12 +268,12 @@ public sealed class LocalHttpHost : IAsyncDisposable
             {
                 return JsonError(400, "INVALID_REQUEST", "上传中断，文件未保存");
             }
-            var finalPath = await fileStore.CommitPartAsync(partPath, safeName, context.RequestAborted);
+            var finalPath = publicUploadStore.CommitPart(partPath, safeName);
             committed = true;
             var finalName = Path.GetFileName(finalPath);
             var fileId = Guid.NewGuid();
             var modifiedAt = DateTimeOffset.UtcNow;
-            session.Publish(new PublishedFile(fileId, finalName, total, modifiedAt, finalPath, FileVisibility.Public));
+            session.AddPublicUpload(new PublicUploadFile(fileId, finalName, total, modifiedAt, finalPath));
             return Results.Json(new
             {
                 file = new { fileId, name = finalName, size = total, modifiedAt }
@@ -204,19 +295,14 @@ public sealed class LocalHttpHost : IAsyncDisposable
         {
             if (!committed)
             {
-                try
-                {
-                    await fileStore.DeletePartAsync(partPath, CancellationToken.None);
-                }
-                catch
-                {
-                    // Best-effort cleanup of the single unfinished payload.
-                }
+                publicUploadStore.DeletePart(partPath);
             }
         }
     }
 
-    private static IResult FileListResult(IEnumerable<PublishedFile> files) => Results.Ok(new
+    private sealed record FileItem(Guid FileId, string Name, long? Size, DateTimeOffset? ModifiedAt);
+
+    private static IResult FileListResult(IEnumerable<FileItem> files) => Results.Ok(new
     {
         files = files.Select(file => new
         {
@@ -229,8 +315,34 @@ public sealed class LocalHttpHost : IAsyncDisposable
 
     private async Task<IResult> ServeFileAsync(HttpContext context, Guid fileId, bool publicEndpoint)
     {
+        string sourcePath;
+        string fileName;
         var file = session.FindFile(fileId);
-        if (file is null || (publicEndpoint && file.Visibility != FileVisibility.Public) || !File.Exists(file.SourceReference))
+        if (file is not null)
+        {
+            if (publicEndpoint && file.Visibility != FileVisibility.Public)
+            {
+                return Results.NotFound(new { error = new { code = "FILE_NOT_FOUND", message = "文件不可用，请确认原文件仍存在" } });
+            }
+            sourcePath = file.SourceReference;
+            fileName = file.Name;
+        }
+        else if (publicEndpoint)
+        {
+            var upload = session.FindPublicUpload(fileId);
+            if (upload is null)
+            {
+                return Results.NotFound(new { error = new { code = "FILE_NOT_FOUND", message = "文件不可用，请确认原文件仍存在" } });
+            }
+            sourcePath = upload.StoragePath;
+            fileName = upload.Name;
+        }
+        else
+        {
+            return Results.NotFound(new { error = new { code = "FILE_NOT_FOUND", message = "文件不可用，请确认原文件仍存在" } });
+        }
+
+        if (!File.Exists(sourcePath))
         {
             return Results.NotFound(new { error = new { code = "FILE_NOT_FOUND", message = "文件不可用，请确认原文件仍存在" } });
         }
@@ -238,7 +350,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
         FileStream stream;
         try
         {
-            stream = new FileStream(file.SourceReference, FileMode.Open, FileAccess.Read, FileShare.Read,
+            stream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
                 256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -252,7 +364,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
         context.Response.Headers.CacheControl = "no-store";
         if (publicEndpoint)
         {
-            context.Response.Headers.ContentDisposition = BuildContentDisposition(file.Name);
+            context.Response.Headers.ContentDisposition = BuildContentDisposition(fileName);
         }
         await using (stream)
         {

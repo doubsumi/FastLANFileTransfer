@@ -448,12 +448,14 @@ public partial class MainWindow : Window
     private void RefreshPublicChannel()
     {
         var local = session.PublishedFiles.Where(file => file.Visibility == FileVisibility.Public).ToList();
+        var localUploads = session.PublicUploads.ToList();
         var devices = session.Devices.OrderBy(d => d.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
         var remote = devices
             .Where(device => remotePublicCache.ContainsKey(device.DeviceId))
             .SelectMany(device => remotePublicCache[device.DeviceId].Select(file => (Device: device, File: file)))
             .ToList();
         var signature = string.Join("|", local.Select(file => $"L:{file.FileId}:{file.Name}:{file.Size}")) + "#" +
+                        string.Join("|", localUploads.Select(file => $"U:{file.FileId}:{file.Name}:{file.Size}")) + "#" +
                         string.Join("|", remote.Select(pair => $"R:{pair.Device.DeviceId}:{pair.File.FileId}:{pair.File.Name}:{pair.File.Size}"));
         if (signature == publicSignature) return;
         publicSignature = signature;
@@ -471,6 +473,19 @@ public partial class MainWindow : Window
                 $"{FormatFileSize(file.Size)} · 本机 · 已公开到公共频道",
                 "复制链接",
                 selectedPublic.Contains(key)));
+        }
+        foreach (var upload in localUploads)
+        {
+            var key = "U:" + upload.FileId;
+            keys.Add(key);
+            publicItems.Add(new PublicItem(
+                null,
+                new RemoteFileDto { FileId = upload.FileId, Name = upload.Name, Size = upload.Size },
+                true,
+                $"{FormatFileSize(upload.Size)} · 本机 · 浏览器上传",
+                "下载",
+                selectedPublic.Contains(key),
+                isPublicUpload: true));
         }
         foreach (var (device, file) in remote)
         {
@@ -1070,6 +1085,11 @@ public partial class MainWindow : Window
     private async void PublicItemAction_Click(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not PublicItem item) return;
+        if (item.IsPublicUpload)
+        {
+            await DownloadLocalPublicUploadAsync(item.File);
+            return;
+        }
         if (item.IsLocal)
         {
             CopyBrowserLink(item.File.FileId);
@@ -1077,6 +1097,47 @@ public partial class MainWindow : Window
         }
         if (item.Device is null) return;
         await DownloadRemoteFileAsync(item.Device, item.File, publicEndpoint: true);
+    }
+
+    /// <summary>
+    /// Saves a browser-uploaded public-channel file into Downloads/轻舟 as the user's own copy.
+    /// The public-channel entry stays available afterwards.
+    /// </summary>
+    private async Task DownloadLocalPublicUploadAsync(RemoteFileDto file)
+    {
+        var upload = session.FindPublicUpload(file.FileId);
+        if (upload is null || !File.Exists(upload.StoragePath))
+        {
+            ShowToast("文件不可用，可能已被移除");
+            return;
+        }
+        try
+        {
+            var partPath = await fileStore.CreatePartAsync(upload.Name, CancellationToken.None);
+            try
+            {
+                await using (var input = new FileStream(upload.StoragePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+                await using (var output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None,
+                    256 * 1024, FileOptions.Asynchronous))
+                {
+                    await input.CopyToAsync(output);
+                    await output.FlushAsync();
+                }
+            }
+            catch
+            {
+                await fileStore.DeletePartAsync(partPath, CancellationToken.None);
+                throw;
+            }
+            var savedPath = await fileStore.CommitPartAsync(partPath, upload.Name, CancellationToken.None);
+            RefreshDownloadHistory();
+            ShowToast($"已下载「{Path.GetFileName(savedPath)}」到 Downloads/轻舟");
+        }
+        catch
+        {
+            ShowToast("下载失败，请检查存储空间");
+        }
     }
 
     private async Task DownloadRemoteFileAsync(NearbyDevice device, RemoteFileDto file, bool publicEndpoint)
@@ -1326,21 +1387,29 @@ public partial class MainWindow : Window
     }
 
     private static string PublicKey(PublicItem item) =>
-        item.IsLocal ? "L:" + item.File.FileId : $"R:{item.Device!.DeviceId}:{item.File.FileId}";
+        item.IsPublicUpload ? "U:" + item.File.FileId
+        : item.IsLocal ? "L:" + item.File.FileId
+        : $"R:{item.Device!.DeviceId}:{item.File.FileId}";
 
     private async void BatchDownloadPublic_Click(object sender, RoutedEventArgs e)
     {
-        var targets = publicItems
-            .Where(item => !item.IsLocal && item.Device is not null && selectedPublic.Contains(PublicKey(item)))
+        var selected = publicItems.Where(item => selectedPublic.Contains(PublicKey(item))).ToList();
+        var uploads = selected.Where(item => item.IsPublicUpload).Select(item => item.File).ToArray();
+        var targets = selected
+            .Where(item => !item.IsLocal && item.Device is not null)
             .Select(item => (Device: item.Device!, File: item.File))
             .ToArray();
-        if (targets.Length == 0)
+        if (uploads.Length == 0 && targets.Length == 0)
         {
-            ShowToast("所选文件中没有可下载的远端文件");
+            ShowToast("所选文件中没有可下载的文件");
             return;
         }
         selectedPublic.Clear();
         UpdatePublicBatchBar();
+        foreach (var upload in uploads)
+        {
+            await DownloadLocalPublicUploadAsync(upload);
+        }
         foreach (var (device, file) in targets)
         {
             await DownloadRemoteFileAsync(device, file, publicEndpoint: true);
@@ -1397,6 +1466,7 @@ public partial class MainWindow : Window
         WriteLocations.ItemsSource = new[]
         {
             new WriteLocation("接收文件、浏览器上传及临时 .part 文件", fileStore.ReceiveDirectory),
+            new WriteLocation("浏览器上传的公共频道临时文件（退出自动清理）", new WindowsPublicUploadStore().Root),
             new WriteLocation("外观设置 settings.json", SettingsStore.DirectoryPath),
             new WriteLocation("程序与安装版卸载文件", AppContext.BaseDirectory),
             new WriteLocation("安装版开始菜单快捷方式", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "轻舟")),
@@ -1659,7 +1729,8 @@ public partial class MainWindow : Window
 
     public sealed class PublicItem
     {
-        public PublicItem(NearbyDevice? Device, RemoteFileDto File, bool IsLocal, string MetaText, string ActionText, bool isSelected)
+        public PublicItem(NearbyDevice? Device, RemoteFileDto File, bool IsLocal, string MetaText, string ActionText,
+            bool isSelected, bool isPublicUpload = false)
         {
             this.Device = Device;
             this.File = File;
@@ -1667,11 +1738,13 @@ public partial class MainWindow : Window
             this.MetaText = MetaText;
             this.ActionText = ActionText;
             IsSelected = isSelected;
+            IsPublicUpload = isPublicUpload;
         }
 
         public NearbyDevice? Device { get; }
         public RemoteFileDto File { get; }
         public bool IsLocal { get; }
+        public bool IsPublicUpload { get; }
         public string Name => File.Name;
         public string MetaText { get; }
         public string Glyph => "\uE7C3";

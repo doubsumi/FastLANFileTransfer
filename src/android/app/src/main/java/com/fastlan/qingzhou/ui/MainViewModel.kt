@@ -60,7 +60,8 @@ data class PublicChannelItem(
     val deviceName: String,
     val platform: Platform,
     val file: RemoteFileInfo,
-    val isLocal: Boolean
+    val isLocal: Boolean,
+    val isPublicUpload: Boolean = false
 )
 
 /** A device conversation recorded in memory after any interaction (including offers). */
@@ -119,9 +120,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     val publicChannel: StateFlow<List<PublicChannelItem>> = combine(
         backend.publishedFiles,
+        backend.publicUploads,
         backend.nearbyDevices,
         remotePublicFiles
-    ) { localFiles, devices, remote ->
+    ) { localFiles, publicUploads, devices, remote ->
         val items = ArrayList<PublicChannelItem>()
         localFiles.filter { it.visibility == FileVisibility.PUBLIC }.forEach { file ->
             items += PublicChannelItem(
@@ -132,12 +134,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isLocal = true
             )
         }
+        publicUploads.forEach { file ->
+            items += PublicChannelItem(
+                deviceId = backend.localDevice.deviceId,
+                deviceName = backend.localDevice.deviceName,
+                platform = Platform.ANDROID,
+                file = file,
+                isLocal = true,
+                isPublicUpload = true
+            )
+        }
         devices.forEach { device ->
             remote[device.id].orEmpty().forEach { file ->
                 items += PublicChannelItem(device.id, device.name, device.platform, file, isLocal = false)
             }
         }
-        items.sortedWith(compareBy({ !it.isLocal }, { it.deviceName.lowercase() }, { it.file.name.lowercase() }))
+        items.sortedWith(
+            compareBy(
+                { !it.isLocal },
+                { it.isPublicUpload },
+                { it.deviceName.lowercase() },
+                { it.file.name.lowercase() }
+            )
+        )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val reportedTerminalTransfers = HashSet<String>()
@@ -323,6 +342,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (items.isEmpty()) return
         viewModelScope.launch {
             for (item in items) {
+                if (item.isPublicUpload) {
+                    when (val outcome = backend.downloadLocalPublicUpload(item.file.fileId)) {
+                        is TransferOutcome.Completed -> {
+                            backend.refreshDownloadHistory()
+                            emitMessage("已下载「${outcome.savedFileName}」到 下载/轻舟")
+                        }
+                        is TransferOutcome.Failed -> emitMessage(outcome.userMessage)
+                        is TransferOutcome.Cancelled -> {}
+                    }
+                    continue
+                }
                 if (item.isLocal) {
                     copyBrowserLink(item.file.fileId)
                     continue

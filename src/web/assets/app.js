@@ -52,6 +52,10 @@
     return "/api/v1/public/files/" + encodePath(fileId) + "/content";
   }
 
+  function downloadUrlOf(file) {
+    return file.downloadUrl || contentUrl(file.fileId);
+  }
+
   function formatSize(bytes) {
     if (bytes === null || bytes === undefined || bytes < 0) return "大小未知";
     if (bytes < 1024) return bytes + " B";
@@ -153,6 +157,15 @@
     var size = document.createElement("span");
     size.textContent = formatSize(file.size);
     meta.appendChild(size);
+    if (file.deviceName) {
+      var ownerSep = document.createElement("span");
+      ownerSep.className = "sep";
+      ownerSep.textContent = "·";
+      meta.appendChild(ownerSep);
+      var owner = document.createElement("span");
+      owner.textContent = file.deviceName;
+      meta.appendChild(owner);
+    }
     var modified = formatDate(file.modifiedAt);
     if (modified) {
       var sep = document.createElement("span");
@@ -169,7 +182,7 @@
 
     var link = document.createElement("a");
     link.className = "file-download";
-    link.href = contentUrl(file.fileId);
+    link.href = downloadUrlOf(file);
     link.setAttribute("download", "");
     link.setAttribute("role", "button");
     link.setAttribute("aria-label", "下载 " + file.name);
@@ -194,12 +207,13 @@
     link.setAttribute("aria-busy", "true");
     // Preflight: fetch resolves once response headers arrive, so an unavailable file is reported
     // as a friendly toast while the actual download still streams natively through the browser.
-    fetch(contentUrl(file.fileId), { cache: "no-store", method: "GET" })
+    var url = downloadUrlOf(file);
+    fetch(url, { cache: "no-store", method: "GET" })
       .then(function (response) {
         if (response.ok && (response.headers.get("content-type") || "").indexOf("application/octet-stream") === 0) {
           if (response.body && response.body.cancel) response.body.cancel();
           var anchor = document.createElement("a");
-          anchor.href = contentUrl(file.fileId);
+          anchor.href = url;
           anchor.download = file.name;
           document.body.appendChild(anchor);
           anchor.click();
@@ -270,14 +284,14 @@
     missingNote.hidden = true;
     return Promise.all([
       fetchJson("/api/v1/device"),
-      fetchJson("/api/v1/public/files")
+      fetchJson("/api/v1/web/files")
     ]).then(function (results) {
       var device = results[0];
       var fileEnvelope = results[1];
       if (device && device.deviceName) {
         deviceNameEl.textContent = device.deviceName;
         var platform = device.platform === "windows" ? "Windows 电脑" : device.platform === "android" ? "Android 设备" : "局域网设备";
-        deviceMetaEl.textContent = platform + " · 通过浏览器直接上传或下载，无需安装应用";
+        deviceMetaEl.textContent = platform + " · 汇总本机与附近在线设备的公开文件，无需安装应用";
       }
       onlinePill.hidden = false;
       lanPill.classList.remove("pill-offline");

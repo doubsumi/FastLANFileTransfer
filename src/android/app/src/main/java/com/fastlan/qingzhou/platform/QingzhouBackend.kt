@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 
 sealed interface PublishResult {
@@ -83,6 +84,7 @@ class QingzhouBackend(
     )
 
     private val receiveStore = AndroidMediaStoreReceiveStore(appContext.contentResolver)
+    private val publicUploadStore = AndroidPrivatePublicUploadStore(File(appContext.filesDir, "public-uploads"))
 
     // Some Wi-Fi drivers filter broadcast frames unless a multicast lock is held. Normal permission,
     // acquired only while the app is online in the foreground and released on background.
@@ -99,6 +101,7 @@ class QingzhouBackend(
     private val engine = QingzhouEngine(
         localDevice = localDevice,
         receiveStore = receiveStore,
+        publicUploadStore = publicUploadStore,
         config = config,
         diagnostics = diagnostics
     )
@@ -135,6 +138,12 @@ class QingzhouBackend(
                     visibility = info.visibility
                 )
             }
+        }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** Browser-uploaded files shown only on the public channel (never in the published list). */
+    val publicUploads: StateFlow<List<RemoteFileInfo>> =
+        engine.publicUploads.map { list ->
+            list.map { RemoteFileInfo(it.fileId, it.name, it.sizeBytes, it.modifiedAtEpochMillis) }
         }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     /** Online peers in the UI model. */
@@ -259,6 +268,10 @@ class QingzhouBackend(
     /** Downloads a file shown in the public channel through the public content endpoint. */
     suspend fun downloadPublicRemoteFile(deviceId: String, file: RemoteFileInfo): TransferOutcome =
         engine.downloadRemoteFile(deviceId, file.fileId, file.name, file.sizeBytes, publicContent = true)
+
+    /** Saves a local browser-uploaded public file into Download/轻舟 as a downloadable copy. */
+    suspend fun downloadLocalPublicUpload(fileId: String): TransferOutcome =
+        engine.downloadPublicUploadToReceive(fileId)
 
     /** Sends a receive invitation for a locally published file to one online device. */
     suspend fun sendOffer(deviceId: String, fileId: String): OfferSendOutcome =

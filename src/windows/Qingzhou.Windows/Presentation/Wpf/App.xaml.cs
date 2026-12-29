@@ -31,6 +31,7 @@ public partial class App : System.Windows.Application
         session = new SessionState();
         discovery = new UdpDiscoveryService(45871);
         new WindowsFileStore().CleanupOrphanedParts();
+        new WindowsPublicUploadStore().Clear();
         httpHost = new LocalHttpHost(45871, session, discovery.DeviceId, Environment.MachineName);
         await httpHost.StartAsync(CancellationToken.None);
         await discovery.StartAsync(CancellationToken.None);
@@ -104,6 +105,9 @@ public partial class App : System.Windows.Application
         singleInstance?.Dispose();
         if (discovery is not null) await discovery.DisposeAsync();
         if (httpHost is not null) await httpHost.DisposeAsync();
+        // Only the owning instance may clear the shared public-upload folder; a forwarded
+        // second instance exits without touching it.
+        if (session is not null) new WindowsPublicUploadStore().Clear();
         base.OnExit(e);
     }
 }

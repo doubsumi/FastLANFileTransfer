@@ -185,8 +185,11 @@ private sealed interface SubPage {
     data class DeviceFiles(val deviceId: String, val name: String, val platform: Platform) : SubPage
 }
 
-private fun publicKey(item: PublicChannelItem): String =
-    if (item.isLocal) "L:${item.file.fileId}" else "R:${item.deviceId}:${item.file.fileId}"
+private fun publicKey(item: PublicChannelItem): String = when {
+    item.isPublicUpload -> "U:${item.file.fileId}"
+    item.isLocal -> "L:${item.file.fileId}"
+    else -> "R:${item.deviceId}:${item.file.fileId}"
+}
 
 /**
  * Modular mobile shell: four full-page bottom tabs (会话 / 附近 / 下载 / 添加), a bottom-left
@@ -1033,19 +1036,20 @@ private fun PublicChannelPage(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    "${formatFileSize(item.file.sizeBytes)} · ${if (item.isLocal) "本机" else item.deviceName}",
+                                    "${formatFileSize(item.file.sizeBytes)} · ${if (item.isPublicUpload) "浏览器上传" else if (item.isLocal) "本机" else item.deviceName}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            val downloadable = !item.isLocal || item.isPublicUpload
                             CapsuleActionButton(
-                                text = if (item.isLocal) "链接" else "下载",
-                                icon = if (item.isLocal) Icons.Outlined.Link else Icons.Rounded.Download,
+                                text = if (downloadable) "下载" else "链接",
+                                icon = if (downloadable) Icons.Rounded.Download else Icons.Outlined.Link,
                                 compact = true
                             ) {
-                                if (item.isLocal) onCopyLink(item.file.fileId) else onDownload(listOf(item))
+                                if (downloadable) onDownload(listOf(item)) else onCopyLink(item.file.fileId)
                             }
                         }
                     }

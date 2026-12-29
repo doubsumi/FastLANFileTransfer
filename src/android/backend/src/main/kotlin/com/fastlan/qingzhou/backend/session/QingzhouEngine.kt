@@ -140,6 +140,8 @@ class PreparedUpload internal constructor(
 class QingzhouEngine(
     val localDevice: LocalDevice,
     private val receiveStore: ReceiveStore,
+    /** Separate store for browser-uploaded public-channel files; never the published list. */
+    private val publicUploadStore: ReceiveStore = receiveStore,
     private val networkEnvironment: NetworkEnvironment = SystemNetworkEnvironment(),
     private val config: BackendConfig = BackendConfig(),
     private val clock: () -> Long = System::currentTimeMillis,
@@ -173,6 +175,29 @@ class QingzhouEngine(
     private val sources = LinkedHashMap<String, PublishedEntry>()
     private val _publishedFiles = MutableStateFlow<List<SharedFileInfo>>(emptyList())
     val publishedFiles: StateFlow<List<SharedFileInfo>> = _publishedFiles.asStateFlow()
+
+    private val publicUploadLock = Any()
+    private val publicUploadSources = LinkedHashMap<String, FileContentSource>()
+    private val _publicUploads = MutableStateFlow<List<SharedFileInfo>>(emptyList())
+
+    /** Browser-uploaded files: exposed only on the public channel, never in the published list. */
+    val publicUploads: StateFlow<List<SharedFileInfo>> = _publicUploads.asStateFlow()
+
+    private fun publicUploadSnapshotLocked() {
+        _publicUploads.value = publicUploadSources.values.map { source ->
+            SharedFileInfo(
+                fileId = source.fileId,
+                name = FileNamePolicy.sanitize(source.name),
+                sizeBytes = source.sizeBytes?.takeIf { it >= 0 },
+                modifiedAtEpochMillis = source.modifiedAtEpochMillis,
+                visibility = FileVisibility.PUBLIC
+            )
+        }
+    }
+
+    /** All local files shown on the public channel: public published files plus browser uploads. */
+    fun publicChannelFiles(): List<SharedFileInfo> =
+        _publishedFiles.value.filter { it.visibility == FileVisibility.PUBLIC } + _publicUploads.value
 
     private val offerLock = Any()
     private val pendingOffers = LinkedHashMap<String, IncomingOffer>()
@@ -210,6 +235,9 @@ class QingzhouEngine(
 
     @Volatile
     private var boundPort: Int = -1
+
+    /** Last bound port kept across foreground restarts so a copied browser link stays valid. */
+    private var lastBoundPort: Int = 0
 
     @Volatile
     private var boundHost: String? = null
@@ -326,9 +354,12 @@ class QingzhouEngine(
     }
 
     /**
-     * Starts the HTTP server on an OS-assigned port bound to the primary private LAN address and
-     * begins presence broadcasts. Also performs the once-per-process cleanup of orphaned pending
-     * receive payloads. Safe to call repeatedly; failures are reported through [status].
+     * Starts the HTTP server on the primary private LAN address and begins presence broadcasts.
+     * The previously bound port is reused across foreground restarts (falling back to an
+     * OS-assigned port if it is busy), so a browser link copied before a picker/background pause
+     * remains valid after the app returns to the foreground. Also performs the once-per-process
+     * cleanup of orphaned pending receive payloads. Safe to call repeatedly; failures are reported
+     * through [status].
      */
     suspend fun startForeground() {
         lifecycleMutex.withLock {
@@ -344,6 +375,14 @@ class QingzhouEngine(
                 } catch (e: Exception) {
                     diagnostics.log("pending receive cleanup failed: ${e.javaClass.simpleName}")
                 }
+                if (publicUploadStore !== receiveStore) {
+                    try {
+                        val removedUploads = publicUploadStore.cleanupOrphanedPending()
+                        if (removedUploads > 0) diagnostics.log("cleaned $removedUploads orphaned public uploads")
+                    } catch (e: Exception) {
+                        diagnostics.log("public upload cleanup failed: ${e.javaClass.simpleName}")
+                    }
+                }
             }
 
             val networks = try {
@@ -357,33 +396,48 @@ class QingzhouEngine(
                 return
             }
             val bindInterface = networks.first()
+            val policy = accessPolicyOverride ?: LanSubnetAccessPolicy(networks)
 
-            val newServer = LocalHttpServer(
-                backend = this,
-                accessPolicy = accessPolicyOverride ?: LanSubnetAccessPolicy(networks),
-                bindHost = bindInterface.hostAddress,
-                diagnostics = diagnostics
-            )
-            try {
-                newServer.start()
-            } catch (e: Exception) {
-                diagnostics.log("http server start failed: ${e.javaClass.simpleName}: ${e.message}")
-                runCatching { newServer.stop() }
+            var newServer: LocalHttpServer? = null
+            var lastStartError: Exception? = null
+            val candidatePorts = if (lastBoundPort in 1..65535) listOf(lastBoundPort, 0) else listOf(0)
+            for (candidatePort in candidatePorts) {
+                val candidate = LocalHttpServer(
+                    backend = this,
+                    accessPolicy = policy,
+                    bindHost = bindInterface.hostAddress,
+                    port = candidatePort,
+                    diagnostics = diagnostics
+                )
+                try {
+                    candidate.start()
+                    newServer = candidate
+                    break
+                } catch (e: Exception) {
+                    lastStartError = e
+                    diagnostics.log("http server start failed on port $candidatePort: ${e.javaClass.simpleName}: ${e.message}")
+                    runCatching { candidate.stop() }
+                }
+            }
+            val startedServer = newServer
+            if (startedServer == null) {
+                diagnostics.log("http server unavailable: ${lastStartError?.javaClass?.simpleName}")
                 _status.value = BackendStatus(ServiceState.UNAVAILABLE, UserMessages.SERVICE_START_FAILED)
                 return
             }
             try {
-                discovery.start(newServer.boundPort)
+                discovery.start(startedServer.boundPort)
             } catch (e: Exception) {
                 diagnostics.log("discovery start failed: ${e.javaClass.simpleName}: ${e.message}")
-                runCatching { newServer.stop() }
+                runCatching { startedServer.stop() }
                 _status.value = BackendStatus(ServiceState.UNAVAILABLE, UserMessages.DISCOVERY_START_FAILED)
                 return
             }
-            server = newServer
-            boundPort = newServer.boundPort
+            server = startedServer
+            boundPort = startedServer.boundPort
+            lastBoundPort = startedServer.boundPort
             boundHost = bindInterface.hostAddress
-            _status.value = BackendStatus(ServiceState.ONLINE, null, newServer.boundPort)
+            _status.value = BackendStatus(ServiceState.ONLINE, null, startedServer.boundPort)
         }
     }
 
@@ -791,11 +845,10 @@ class QingzhouEngine(
     }
 
     /**
-     * Receives one browser-uploaded file: streams [read] into a single pending receive payload via
-     * [ReceiveStore], commits it, then publishes it to the public channel using the committed file
-     * itself as the source (no second copy). [read] fills the supplied buffer and returns the byte
-     * count, 0 when no byte is currently available, or -1 at EOF. [declaredLength] is the HTTP
-     * Content-Length when known.
+     * Receives one browser-uploaded file into the dedicated [publicUploadStore] (never the user's
+     * receive directory or the published list), commits it, then registers it as a public-channel
+     * only entry. [read] fills the supplied buffer and returns the byte count, 0 when no byte is
+     * currently available, or -1 at EOF. [declaredLength] is the HTTP Content-Length when known.
      */
     suspend fun acceptBrowserUpload(
         desiredName: String,
@@ -829,7 +882,7 @@ class QingzhouEngine(
         try {
             if (handle.aborted) throw CancellationException("service stopped")
             val created = try {
-                receiveStore.createPending(safeName)
+                publicUploadStore.createPending(safeName)
             } catch (e: DestinationUnavailableException) {
                 throw e
             } catch (e: Exception) {
@@ -884,7 +937,18 @@ class QingzhouEngine(
             if (handle.aborted || _status.value.state != ServiceState.ONLINE) {
                 throw CancellationException("service stopped")
             }
-            return publish(source, FileVisibility.PUBLIC)
+            val info = SharedFileInfo(
+                fileId = fileId,
+                name = FileNamePolicy.sanitize(source.name),
+                sizeBytes = source.sizeBytes?.takeIf { it >= 0 },
+                modifiedAtEpochMillis = source.modifiedAtEpochMillis,
+                visibility = FileVisibility.PUBLIC
+            )
+            synchronized(publicUploadLock) {
+                publicUploadSources[fileId] = source
+                publicUploadSnapshotLocked()
+            }
+            return info
         } catch (e: ApiException) {
             throw e
         } catch (e: CancellationException) {
@@ -969,11 +1033,15 @@ class QingzhouEngine(
             throw if (state == ServiceState.OFFLINE) ApiException(ErrorCode.DEVICE_OFFLINE) else
                 ApiException(ErrorCode.SERVICE_UNAVAILABLE)
         }
-        val source = synchronized(publishedLock) {
-            val entry = sources[fileId] ?: throw ApiException(ErrorCode.FILE_NOT_FOUND)
-            if (publicOnly && entry.visibility != FileVisibility.PUBLIC) throw ApiException(ErrorCode.FILE_NOT_FOUND)
-            entry.source
-        }
+        val source = run {
+            val published = synchronized(publishedLock) {
+                val entry = sources[fileId]
+                if (entry != null && (!publicOnly || entry.visibility == FileVisibility.PUBLIC)) entry.source else null
+            }
+            if (published != null) published
+            else if (publicOnly) synchronized(publicUploadLock) { publicUploadSources[fileId] }
+            else null
+        } ?: throw ApiException(ErrorCode.FILE_NOT_FOUND)
         val transferId = randomId()
         if (!acquirePair(remoteHostAddress, transferId)) {
             throw ApiException(ErrorCode.TRANSFER_IN_PROGRESS, "对方正在传输其他文件，请稍后再试")
@@ -1006,6 +1074,61 @@ class QingzhouEngine(
         handle.abortAction = { runCatching { stream.close() } }
         registerHandle(handle)
         return PreparedUpload(handle, stream, length, name)
+    }
+
+    /**
+     * Saves a browser-uploaded public file into the normal receive directory as a downloadable
+     * copy. The public-only source remains available on the public channel.
+     */
+    suspend fun downloadPublicUploadToReceive(fileId: String): TransferOutcome {
+        if (!isOnline()) {
+            return TransferOutcome.Failed(null, ErrorCode.DEVICE_OFFLINE, UserMessages.SELF_OFFLINE)
+        }
+        val source = synchronized(publicUploadLock) { publicUploadSources[fileId] }
+            ?: return TransferOutcome.Failed(null, ErrorCode.FILE_NOT_FOUND, "文件不存在或已失效")
+        val pending = try {
+            receiveStore.createPending(source.name)
+        } catch (e: Exception) {
+            return TransferOutcome.Failed(null, ErrorCode.DESTINATION_UNAVAILABLE, UserMessages.DESTINATION_UNAVAILABLE)
+        }
+        var committed = false
+        try {
+            val buffer = ByteArray(config.transferBufferBytes)
+            var total = 0L
+            withContext(Dispatchers.IO) {
+                val stream = source.open()
+                try {
+                    val input = stream.input
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        pending.write(buffer, 0, read)
+                        total += read
+                    }
+                } finally {
+                    runCatching { stream.close() }
+                }
+            }
+            val savedName = pending.commit()
+            committed = true
+            return TransferOutcome.Completed(randomId(), savedName, total)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ContentUnavailableException) {
+            return TransferOutcome.Failed(null, ErrorCode.SOURCE_UNREADABLE, UserMessages.SOURCE_UNAVAILABLE)
+        } catch (e: DestinationUnavailableException) {
+            return TransferOutcome.Failed(null, ErrorCode.DESTINATION_UNAVAILABLE, UserMessages.DESTINATION_UNAVAILABLE)
+        } catch (e: Exception) {
+            return TransferOutcome.Failed(null, ErrorCode.INTERNAL_ERROR, UserMessages.TRANSFER_FAILED)
+        } finally {
+            if (!committed) {
+                withContext(NonCancellable) {
+                    runCatching { pending.abort() }
+                }
+            }
+        }
     }
 
     /**

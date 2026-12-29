@@ -8,19 +8,26 @@
 
 | 文件 | 平台 | 说明 | 大小 |
 | --- | --- | --- | ---: |
-| `Qingzhou-v0.1.5.exe` | Windows | 便携版，单文件自包含（无需安装 .NET） | 167,997,924 字节 |
-| `Qingzhou-v0.1.5-setup.exe` | Windows | Inno Setup 安装版（开始菜单 / 桌面快捷方式 / 右键发送 / 卸载清理） | 52,738,207 字节 |
-| `Qingzhou-v0.1.5.apk` | Android | Release APK（Android 10+，调试签名） | 47,734,267 字节 |
+| `Qingzhou-v0.1.5.exe` | Windows | 便携版，单文件自包含（无需安装 .NET） | 168,018,404 字节 |
+| `Qingzhou-v0.1.5-setup.exe` | Windows | Inno Setup 安装版（开始菜单 / 桌面快捷方式 / 右键发送 / 卸载清理） | 52,744,068 字节 |
+| `Qingzhou-v0.1.5.apk` | Android | Release APK（Android 10+，调试签名） | 47,783,419 字节 |
 
 ### 校验和（SHA-256）
 
 ```text
-1d3821e2699517e035bbcb099cbbd1255d6c985b25ab5e1c91dc085613e6b8ca  Qingzhou-v0.1.5.exe
-7459b92cfd819bdc6e120926aa3038d89eb5f1298ce7a19a43c17a8b590c1139  Qingzhou-v0.1.5-setup.exe
-472fd48f5dbddfe4fcd8975dc7521299cbdebfe3a2c8fdfa20ea8047ee0c7f50  Qingzhou-v0.1.5.apk
+2df37aae258a8fd74eeeb7013e95da81d4ba8298a40af1f792b7573f4b9e4c0b  Qingzhou-v0.1.5.exe
+88ff0509300c96f3f6c6a8e713169b318514102d1e0effe995e9884cc55a5291  Qingzhou-v0.1.5-setup.exe
+040f9739021c73b43e905f6e0f27a28dbc8d22b8b58df03bb2319581467cb515  Qingzhou-v0.1.5.apk
 ```
 
 ## 本版更新（v0.1.5）
+
+### 公共频道与浏览器访问修复
+
+- **浏览器页面汇总局域网公共频道**：浏览器页面不再只显示所连主机本机的公开文件，而是通过主机新增的聚合接口同时展示本机与附近在线设备的公开文件（与桌面端 / 手机端 App 的公共频道一致），并标注文件所属设备；手机 App 上传的文件在浏览器中可见且可直接下载。
+- **浏览器上传与下载修复**：Android 端返回前台时复用上次绑定的 HTTP 端口，已复制或已打开的浏览器链接不再因端口变化而失效。
+- **公共文件直接下载**：浏览器上传到公共频道的文件在 Android 与 Windows 客户端支持直接「下载」，不再只显示「复制链接」。
+- **已发布列表分离**：浏览器上传的文件仅进入公共频道，不再混入客户端的「已发布」列表。
 
 ### Windows 安装版的完整卸载还原
 

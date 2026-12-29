@@ -16,8 +16,11 @@ import com.fastlan.qingzhou.backend.protocol.Protocol
 import com.fastlan.qingzhou.backend.protocol.ProtocolJson
 import com.fastlan.qingzhou.backend.protocol.PublishedFileDto
 import com.fastlan.qingzhou.backend.protocol.PublishedFileEnvelopeDto
+import com.fastlan.qingzhou.backend.protocol.WebPublicFileDto
+import com.fastlan.qingzhou.backend.protocol.WebPublicFileListDto
 import com.fastlan.qingzhou.backend.session.QingzhouEngine
 import com.fastlan.qingzhou.backend.session.PreparedUpload
+import com.fastlan.qingzhou.backend.session.RemoteFilesOutcome
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -43,6 +46,10 @@ import io.ktor.utils.io.cancel
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -105,8 +112,16 @@ internal class LocalHttpServer(
                 get("/public/files") {
                     call.apiCall {
                         requireOnline()
-                        val publicFiles = backend.publishedFiles.value.filter { it.visibility == FileVisibility.PUBLIC }
-                        respondJson(encodeFileList(publicFiles))
+                        // Read-only public listing is fetched cross-origin by the browser page on
+                        // another device of the same LAN (LAN-wide public channel aggregation).
+                        call.response.header("Access-Control-Allow-Origin", "*")
+                        respondJson(encodeFileList(backend.publicChannelFiles()))
+                    }
+                }
+                get("/web/files") {
+                    call.apiCall {
+                        requireOnline()
+                        respondJson(encodeWebFileList())
                     }
                 }
                 get("/files/{fileId}/content") {
@@ -199,6 +214,61 @@ internal class LocalHttpServer(
         }
     }
 
+    /**
+     * Browser-facing aggregated public channel: this device's public files (published + browser
+     * uploads) plus the public lists of every online nearby device, fetched live with a short
+     * timeout. Mirrors what the desktop/mobile apps show in their public-channel tab so the web
+     * page is not limited to the host's own files. Existing `/api/v1/public/files` stays
+     * device-local for the app-to-app protocol.
+     */
+    private suspend fun encodeWebFileList(): String {
+        val localDevice = backend.localDevice
+        val items = ArrayList<WebPublicFileDto>()
+        backend.publicChannelFiles().forEach { file ->
+            items += WebPublicFileDto(
+                fileId = file.fileId,
+                name = file.name,
+                size = file.sizeBytes,
+                modifiedAt = file.modifiedAtEpochMillis?.let(IsoTime::format),
+                deviceId = localDevice.deviceId,
+                deviceName = localDevice.deviceName,
+                platform = localDevice.platform.wire,
+                local = true,
+                downloadUrl = "${Protocol.API_PREFIX}/public/files/${file.fileId}/content"
+            )
+        }
+        val peers = backend.nearbyDevices.value.sortedWith(
+            compareBy({ it.deviceName.lowercase() }, { it.deviceId })
+        )
+        val remote = coroutineScope {
+            peers.map { device ->
+                async {
+                    val outcome = withTimeoutOrNull(2_500L) {
+                        runCatching { backend.listRemotePublicFiles(device.deviceId) }.getOrNull()
+                    }
+                    device to ((outcome as? RemoteFilesOutcome.Success)?.files.orEmpty())
+                }
+            }.awaitAll()
+        }
+        remote.forEach { (device, files) ->
+            files.forEach { file ->
+                items += WebPublicFileDto(
+                    fileId = file.fileId,
+                    name = file.name,
+                    size = file.sizeBytes,
+                    modifiedAt = file.modifiedAtEpochMillis?.let(IsoTime::format),
+                    deviceId = device.deviceId,
+                    deviceName = device.deviceName,
+                    platform = device.platform.wire,
+                    local = false,
+                    downloadUrl = "http://${device.hostAddress}:${device.httpPort}" +
+                        "${Protocol.API_PREFIX}/public/files/${file.fileId}/content"
+                )
+            }
+        }
+        return ProtocolJson.json.encodeToString(WebPublicFileListDto.serializer(), WebPublicFileListDto(items))
+    }
+
     private fun encodeFileList(files: List<SharedFileInfo>): String {
         val dtos = files.map { info ->
             PublishedFileDto(
@@ -212,6 +282,11 @@ internal class LocalHttpServer(
     }
 
     private suspend fun handleContentRequest(call: ApplicationCall, publicOnly: Boolean) {
+        if (publicOnly) {
+            // Allow the browser page opened on another LAN device to read errors and probe the
+            // remote public content endpoint before starting the native download.
+            call.response.header("Access-Control-Allow-Origin", "*")
+        }
         val remote = call.remoteInet4
         if (remote == null || !accessPolicy.isAllowed(remote)) {
             call.respondApiError(ApiException(ErrorCode.LAN_ACCESS_DENIED))

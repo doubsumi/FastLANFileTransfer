@@ -4,6 +4,7 @@ import com.fastlan.qingzhou.backend.model.DevicePlatform
 import com.fastlan.qingzhou.backend.model.FileVisibility
 import com.fastlan.qingzhou.backend.model.LocalDevice
 import com.fastlan.qingzhou.backend.model.ServiceState
+import com.fastlan.qingzhou.backend.model.TransferOutcome
 import com.fastlan.qingzhou.backend.net.RemoteAccessPolicy
 import com.fastlan.qingzhou.backend.protocol.ErrorCode
 import com.fastlan.qingzhou.backend.session.BackendConfig
@@ -57,9 +58,10 @@ class BrowserUploadTest {
     }
 
     @Test
-    fun uploadedFileStreamsIntoReceiveStoreAndJoinsPublicChannel() = runBlocking {
+    fun uploadedFileStreamsIntoPublicStoreAndJoinsPublicChannel() = runBlocking {
+        val receiveStore = MemoryReceiveStore()
         val store = MemoryReceiveStore()
-        val rig = buildEngine("Phone-A", store)
+        val rig = buildEngine("Phone-A", receiveStore, publicUploadStore = store)
         rig.engine.startForeground()
         try {
             val port = rig.engine.status.value.httpPort!!
@@ -73,16 +75,22 @@ class BrowserUploadTest {
             assertEquals("网页上传 报告.pdf", jsonField(json, "name"))
             assertEquals(data.size.toString(), jsonField(json, "size"))
 
-            // Exactly one pending payload was created, committed and never left dangling.
+            // Exactly one pending payload was created in the public upload store, committed and
+            // never left dangling; the user's Downloads receive store stayed untouched.
             assertEquals(1, store.createdCount)
             assertEquals(1, store.committedCount())
             assertEquals(0, store.activeCount())
             assertArrayEquals(data, store.committedBytes("网页上传 报告.pdf"))
+            assertEquals(0, receiveStore.createdCount)
 
-            // The uploaded file is public immediately and visible through the public channel.
-            val published = rig.engine.publishedFiles.value.single()
-            assertEquals(fileId, published.fileId)
-            assertEquals(FileVisibility.PUBLIC, published.visibility)
+            // Public uploads are public-channel only: never in the published list and not served by
+            // the regular files endpoint.
+            assertTrue(rig.engine.publishedFiles.value.isEmpty())
+            val uploaded = rig.engine.publicUploads.value.single()
+            assertEquals(fileId, uploaded.fileId)
+            assertEquals(FileVisibility.PUBLIC, uploaded.visibility)
+            assertEquals("{\"files\":[]}", httpGet("$url/api/v1/files").body().toString(Charsets.UTF_8))
+            assertEquals(404, httpGet("$url/api/v1/files/$fileId/content").statusCode())
             val listing = httpGet("$url/api/v1/public/files").body().toString(Charsets.UTF_8)
             assertTrue(listing, listing.contains("\"fileId\":\"$fileId\""))
             assertTrue(listing, listing.contains("\"name\":\"网页上传 报告.pdf\""))
@@ -108,7 +116,7 @@ class BrowserUploadTest {
             val secondDownload = httpGet("$url/api/v1/public/files/$secondId/content")
             assertEquals(200, secondDownload.statusCode())
             assertArrayEquals(second, secondDownload.body())
-            assertEquals(2, rig.engine.publishedFiles.value.size)
+            assertEquals(2, rig.engine.publicUploads.value.size)
 
             // Zero-byte files are accepted and remain downloadable.
             val zero = upload("$url/api/v1/public/files", ByteArray(0), encodeName("空文件.txt"))
@@ -117,6 +125,19 @@ class BrowserUploadTest {
             val zeroDownload = httpGet("$url/api/v1/public/files/$zeroId/content")
             assertEquals(200, zeroDownload.statusCode())
             assertEquals(0, zeroDownload.body().size)
+            assertEquals(3, rig.engine.publicUploads.value.size)
+
+            // Downloading a public upload into the normal receive directory creates the user copy;
+            // the public-channel entry stays available afterwards.
+            val saved = rig.engine.downloadPublicUploadToReceive(fileId!!)
+            assertTrue(saved is TransferOutcome.Completed)
+            saved as TransferOutcome.Completed
+            assertEquals("网页上传 报告.pdf", saved.savedFileName)
+            assertEquals(data.size.toLong(), saved.bytes)
+            assertEquals(1, receiveStore.createdCount)
+            assertEquals(1, receiveStore.committedCount())
+            assertArrayEquals(data, receiveStore.committedBytes("网页上传 报告.pdf"))
+            assertTrue(rig.engine.publicUploads.value.any { it.fileId == fileId })
         } finally {
             shutdown(rig)
         }
@@ -124,9 +145,10 @@ class BrowserUploadTest {
 
     @Test
     fun uploadValidatesMediaTypeHeadersAndSizeLimits() = runBlocking {
+        val receiveStore = MemoryReceiveStore()
         val store = MemoryReceiveStore()
         val config = BackendConfig(maxBrowserUploadBytes = 1024L)
-        val rig = buildEngine("Phone-A", store, config = config)
+        val rig = buildEngine("Phone-A", receiveStore, config = config, publicUploadStore = store)
         rig.engine.startForeground()
         try {
             val port = rig.engine.status.value.httpPort!!
@@ -161,6 +183,7 @@ class BrowserUploadTest {
             assertEquals(0, store.committedCount())
             assertEquals(0, store.activeCount())
             assertTrue(rig.engine.publishedFiles.value.isEmpty())
+            assertTrue(rig.engine.publicUploads.value.isEmpty())
 
             // A storage failure while writing maps to DESTINATION_UNAVAILABLE and aborts the payload.
             store.failAfterBytes = 100
@@ -170,6 +193,7 @@ class BrowserUploadTest {
             assertEquals(0, store.committedCount())
             assertEquals(0, store.activeCount())
             assertTrue(rig.engine.publishedFiles.value.isEmpty())
+            assertTrue(rig.engine.publicUploads.value.isEmpty())
         } finally {
             shutdown(rig)
         }
@@ -177,8 +201,9 @@ class BrowserUploadTest {
 
     @Test
     fun uploadPathTraversalNameIsSanitized() = runBlocking {
+        val receiveStore = MemoryReceiveStore()
         val store = MemoryReceiveStore()
-        val rig = buildEngine("Phone-A", store)
+        val rig = buildEngine("Phone-A", receiveStore, publicUploadStore = store)
         rig.engine.startForeground()
         try {
             val url = "http://127.0.0.1:${rig.engine.status.value.httpPort!!}/api/v1/public/files"
@@ -220,9 +245,10 @@ class BrowserUploadTest {
 
     @Test
     fun stoppingServiceAbortsActiveBrowserUploadAndRemovesPendingPayload() = runBlocking {
+        val receiveStore = MemoryReceiveStore()
         val store = MemoryReceiveStore()
         store.gateWrites = CompletableDeferred()
-        val rig = buildEngine("Phone-A", store)
+        val rig = buildEngine("Phone-A", receiveStore, publicUploadStore = store)
         rig.engine.startForeground()
         try {
             val port = rig.engine.status.value.httpPort!!
@@ -238,6 +264,7 @@ class BrowserUploadTest {
             assertTrue(store.activeCount() == 0)
             assertEquals(0, store.committedCount())
             assertTrue(rig.engine.publishedFiles.value.isEmpty())
+            assertTrue(rig.engine.publicUploads.value.isEmpty())
             assertEquals(ServiceState.OFFLINE, rig.engine.status.value.state)
 
             store.gateWrites?.complete(Unit)
@@ -248,6 +275,7 @@ class BrowserUploadTest {
             assertEquals(0, store.activeCount())
             assertEquals(0, store.committedCount())
             assertTrue(rig.engine.publishedFiles.value.isEmpty())
+            assertTrue(rig.engine.publicUploads.value.isEmpty())
         } finally {
             store.gateWrites?.complete(Unit)
             shutdown(rig)

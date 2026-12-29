@@ -29,6 +29,22 @@ data class PublishedFileDto(
 data class FileListDto(val files: List<PublishedFileDto>)
 
 @Serializable
+data class WebPublicFileDto(
+    val fileId: String,
+    val name: String,
+    val size: Long? = null,
+    val modifiedAt: String? = null,
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String,
+    val local: Boolean,
+    val downloadUrl: String
+)
+
+@Serializable
+data class WebPublicFileListDto(val files: List<WebPublicFileDto>)
+
+@Serializable
 data class PublishedFileEnvelopeDto(val file: PublishedFileDto)
 
 @Serializable

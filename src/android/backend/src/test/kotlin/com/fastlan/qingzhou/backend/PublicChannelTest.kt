@@ -253,4 +253,67 @@ class PublicChannelTest {
             engine.shutdown()
         }
     }
+
+    @Test
+    fun foregroundRestartReusesHttpPortSoBrowserLinksStayValid() = runBlocking {
+        val rig = buildEngine("Phone-A", MemoryReceiveStore())
+        rig.engine.startForeground()
+        try {
+            val firstPort = rig.engine.status.value.httpPort!!
+            assertEquals("http://127.0.0.1:$firstPort/web/", rig.engine.browserUrl())
+            rig.engine.stopToBackground()
+            assertNull(rig.engine.browserUrl())
+            assertEquals(ServiceState.OFFLINE, rig.engine.status.value.state)
+            rig.engine.startForeground()
+            val secondPort = rig.engine.status.value.httpPort!!
+            assertEquals(firstPort, secondPort)
+            assertEquals("http://127.0.0.1:$secondPort/web/", rig.engine.browserUrl())
+
+            // A file published after returning to foreground is visible at the previously copied link.
+            val source = BytesSource("shared.txt", data = ByteArray(16) { 7 })
+            val info = rig.engine.publish(source, FileVisibility.PUBLIC)
+            val listing = httpGet("http://127.0.0.1:$firstPort/api/v1/public/files").body().toString(Charsets.UTF_8)
+            assertTrue(listing, listing.contains("\"fileId\":\"${info.fileId}\""))
+        } finally {
+            runCatching { rig.engine.stopToBackground() }
+            runCatching { rig.engine.shutdown() }
+        }
+    }
+
+    @Test
+    fun webChannelAggregatesLocalAndNearbyPublicFilesForBrowser() = runBlocking {
+        val (a, b, ports) = startPair()
+        val portA = ports.first
+        val portB = ports.second
+        val urlA = "http://127.0.0.1:$portA"
+        val urlB = "http://127.0.0.1:$portB"
+        try {
+            val localPublic = a.engine.publish(BytesSource("A公开.txt", data = ByteArray(32) { 1 }), FileVisibility.PUBLIC)
+            a.engine.publish(BytesSource("A私有.txt", data = ByteArray(16) { 2 }), FileVisibility.PRIVATE)
+            b.engine.publish(BytesSource("手机 上传.pdf", data = ByteArray(64) { 3 }), FileVisibility.PUBLIC)
+
+            // Browser on B's host sees B's own public file plus A's public file with an absolute
+            // download URL that points at the device owning the file.
+            val webB = httpGet("$urlB/api/v1/web/files")
+            assertEquals(200, webB.statusCode())
+            val textB = webB.body().toString(Charsets.UTF_8)
+            assertTrue(textB, textB.contains("\"name\":\"手机 上传.pdf\""))
+            assertTrue(textB, textB.contains("\"name\":\"A公开.txt\""))
+            assertFalse(textB, textB.contains("A私有.txt"))
+            assertTrue(textB, textB.contains("\"local\":true"))
+            assertTrue(textB, textB.contains("\"local\":false"))
+            assertTrue(
+                textB,
+                textB.contains("\"downloadUrl\":\"http://127.0.0.1:$portA/api/v1/public/files/${localPublic.fileId}/content\"")
+            )
+
+            // Remote content is downloadable straight from the browser; public GET endpoints are CORS-readable.
+            val remoteContent = httpGet("$urlA/api/v1/public/files/${localPublic.fileId}/content")
+            assertEquals(200, remoteContent.statusCode())
+            assertEquals("*", remoteContent.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
+            assertEquals("*", httpGet("$urlA/api/v1/public/files").headers().firstValue("Access-Control-Allow-Origin").orElse(""))
+        } finally {
+            shutdown(a, b)
+        }
+    }
 }
