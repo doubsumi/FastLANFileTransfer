@@ -8,6 +8,7 @@ public sealed class SessionState
     private readonly List<PublishedFile> publishedFiles = [];
     private readonly List<PublicUploadFile> publicUploads = [];
     private readonly Dictionary<Guid, NearbyDevice> devices = [];
+    private readonly Dictionary<string, FileInvite> invites = new(StringComparer.Ordinal);
     public event EventHandler? Changed;
     public event EventHandler<ReceiveOffer>? OfferReceived;
     public IReadOnlyList<PublishedFile> PublishedFiles { get { lock (gate) return publishedFiles.ToArray(); } }
@@ -34,4 +35,40 @@ public sealed class SessionState
     public void UpsertDevice(NearbyDevice device) { lock (gate) devices[device.DeviceId] = device; Changed?.Invoke(this, EventArgs.Empty); }
     public void RemoveDevice(Guid deviceId) { lock (gate) devices.Remove(deviceId); Changed?.Invoke(this, EventArgs.Empty); }
     public void ReceiveOffer(ReceiveOffer offer) => OfferReceived?.Invoke(this, offer);
+
+    public void AddInvite(FileInvite invite)
+    {
+        lock (gate)
+        {
+            PruneInvitesLocked(DateTimeOffset.UtcNow);
+            invites[invite.Token] = invite;
+        }
+    }
+
+    public void RemoveInvite(string token)
+    {
+        lock (gate) invites.Remove(token);
+    }
+
+    public bool TryValidateInvite(string token, Guid fileId, string remoteAddress, DateTimeOffset now)
+    {
+        lock (gate)
+        {
+            PruneInvitesLocked(now);
+            return invites.TryGetValue(token, out var invite) &&
+                   invite.FileId == fileId &&
+                   string.Equals(invite.TargetAddress, remoteAddress, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private void PruneInvitesLocked(DateTimeOffset now)
+    {
+        List<string>? expired = null;
+        foreach (var pair in invites)
+        {
+            if (pair.Value.ExpiresAt < now) (expired ??= []).Add(pair.Key);
+        }
+        if (expired is null) return;
+        foreach (var key in expired) invites.Remove(key);
+    }
 }

@@ -70,6 +70,7 @@ internal class LocalHttpServer(
     private val diagnostics: DiagnosticSink = DiagnosticSink.NONE
 ) {
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
+    private val rateLimiter = RateLimiter()
 
     var boundPort: Int = -1
         private set
@@ -106,7 +107,9 @@ internal class LocalHttpServer(
                 get("/files") {
                     call.apiCall {
                         requireOnline()
-                        respondJson(encodeFileList(backend.publishedFiles.value))
+                        // Public device-detail listing only: non-public files never appear here and
+                        // are only exposed to an invited receiver through the offer flow.
+                        respondJson(encodeFileList(backend.publishedFiles.value.filter { it.visibility == FileVisibility.PUBLIC }))
                     }
                 }
                 get("/public/files") {
@@ -147,11 +150,8 @@ internal class LocalHttpServer(
                         val declaredLength = request.headers[HttpHeaders.ContentLength]?.let { raw ->
                             raw.toLongOrNull() ?: throw ApiException(ErrorCode.INVALID_REQUEST, "请求内容无效")
                         }
-                        if (declaredLength != null) {
-                            if (declaredLength < 0) throw ApiException(ErrorCode.INVALID_REQUEST, "请求内容无效")
-                            if (declaredLength > backend.maxBrowserUploadBytes) {
-                                throw ApiException(ErrorCode.FILE_TOO_LARGE)
-                            }
+                        if (declaredLength != null && declaredLength < 0) {
+                            throw ApiException(ErrorCode.INVALID_REQUEST, "请求内容无效")
                         }
                         val channel = receiveChannel()
                         val saved = backend.acceptBrowserUpload(fileName, declaredLength) { buffer ->
@@ -292,9 +292,15 @@ internal class LocalHttpServer(
             call.respondApiError(ApiException(ErrorCode.LAN_ACCESS_DENIED))
             return
         }
+        if (!rateLimiter.allow(remote.hostAddress ?: "")) {
+            call.response.header("Retry-After", "1")
+            call.respondApiError(ApiException(ErrorCode.RATE_LIMITED))
+            return
+        }
         val fileId = call.parameters["fileId"].orEmpty()
+        val inviteToken = if (publicOnly) null else call.request.headers[Protocol.HEADER_INVITE]
         val upload: PreparedUpload = try {
-            backend.prepareUpload(fileId, remote.hostAddress ?: "", publicOnly = publicOnly)
+            backend.prepareUpload(fileId, remote.hostAddress ?: "", publicOnly = publicOnly, inviteToken = inviteToken)
         } catch (e: ApiException) {
             call.respondApiError(e)
             return
@@ -370,6 +376,11 @@ internal class LocalHttpServer(
             respondText("仅允许同一局域网设备访问", plainText(), HttpStatusCode.Forbidden)
             return
         }
+        if (!rateLimiter.allow(remote.hostAddress ?: "")) {
+            response.header("Retry-After", "1")
+            respondText("请求过于频繁，请稍后重试", plainText(), HttpStatusCode.TooManyRequests)
+            return
+        }
         if (!backend.isOnline()) {
             respondText("设备当前不在线", plainText(), HttpStatusCode.ServiceUnavailable)
             return
@@ -423,6 +434,10 @@ internal class LocalHttpServer(
             val remote = remoteInet4
             if (remote == null || !accessPolicy.isAllowed(remote)) {
                 throw ApiException(ErrorCode.LAN_ACCESS_DENIED)
+            }
+            if (!rateLimiter.allow(remote.hostAddress ?: "")) {
+                response.header("Retry-After", "1")
+                throw ApiException(ErrorCode.RATE_LIMITED)
             }
             block()
         } catch (e: ApiException) {

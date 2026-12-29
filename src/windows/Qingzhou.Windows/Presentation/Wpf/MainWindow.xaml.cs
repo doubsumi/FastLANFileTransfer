@@ -925,6 +925,9 @@ public partial class MainWindow : Window
         {
             foreach (var file in files)
             {
+                var inviteToken = InviteCrypto.NewToken();
+                var expiresAt = DateTimeOffset.UtcNow.AddSeconds(60);
+                session.AddInvite(new FileInvite(inviteToken, file.FileId, device.Address, expiresAt));
                 var payload = new
                 {
                     offerId = Guid.NewGuid(),
@@ -933,8 +936,9 @@ public partial class MainWindow : Window
                     fileId = file.FileId,
                     fileName = file.Name,
                     fileSize = file.Size,
-                    expiresAt = DateTimeOffset.UtcNow.AddSeconds(60),
-                    sourceHttpPort = httpHost.Port
+                    expiresAt,
+                    sourceHttpPort = httpHost.Port,
+                    inviteToken
                 };
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
                 using var response = await httpClient.PostAsJsonAsync($"http://{device.Address}:{device.HttpPort}/api/v1/offers", payload, timeout.Token);
@@ -944,6 +948,7 @@ public partial class MainWindow : Window
                 }
                 else
                 {
+                    session.RemoveInvite(inviteToken);
                     lastError = await TryReadErrorMessageAsync(response) ?? "通知发送失败，对方可能已经离线";
                 }
             }
@@ -1024,9 +1029,9 @@ public partial class MainWindow : Window
         currentOffer = null;
         offerQueue.Dequeue();
         CloseModal();
-        if (offer.SourceAddress is null)
+        if (offer.SourceAddress is null || string.IsNullOrEmpty(offer.InviteToken))
         {
-            ShowToast("对方设备地址不可用，无法接收文件");
+            ShowToast("邀请已失效，无法接收文件");
             return;
         }
         var device = new NearbyDevice(
@@ -1036,7 +1041,7 @@ public partial class MainWindow : Window
             offer.SourceAddress,
             offer.SourceHttpPort ?? 45871,
             DateTimeOffset.UtcNow);
-        await DownloadRemoteFileAsync(device, new RemoteFileDto { FileId = offer.FileId, Name = offer.FileName, Size = offer.FileSize }, publicEndpoint: false);
+        await DownloadRemoteFileAsync(device, new RemoteFileDto { FileId = offer.FileId, Name = offer.FileName, Size = offer.FileSize }, publicEndpoint: false, inviteToken: offer.InviteToken);
     }
 
     private void RejectOffer_Click(object sender, RoutedEventArgs e)
@@ -1140,7 +1145,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task DownloadRemoteFileAsync(NearbyDevice device, RemoteFileDto file, bool publicEndpoint)
+    private async Task DownloadRemoteFileAsync(NearbyDevice device, RemoteFileDto file, bool publicEndpoint, string? inviteToken = null)
     {
         downloadCts?.Cancel();
         downloadCts?.Dispose();
@@ -1169,7 +1174,7 @@ public partial class MainWindow : Window
         var completed = false;
         try
         {
-            await foreach (var progress in transfer.DownloadAsync(new Uri(url), file.Name, cts.Token).WithCancellation(cts.Token))
+            await foreach (var progress in transfer.DownloadAsync(new Uri(url), file.Name, cts.Token, inviteToken, file.FileId).WithCancellation(cts.Token))
             {
                 var seconds = stopwatch.Elapsed.TotalSeconds;
                 if (progress.IsCompleted)
@@ -1208,7 +1213,7 @@ public partial class MainWindow : Window
         {
             if (!ReferenceEquals(downloadCts, cts)) return;
             TransferDock.Visibility = Visibility.Collapsed;
-            ShowToast(FriendlyTransferError(exception), () => DownloadRemoteFileAsync(device, file, publicEndpoint), TimeSpan.FromSeconds(6));
+            ShowToast(FriendlyTransferError(exception), () => DownloadRemoteFileAsync(device, file, publicEndpoint, inviteToken), TimeSpan.FromSeconds(6));
         }
         finally
         {

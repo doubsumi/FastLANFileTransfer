@@ -1,6 +1,8 @@
 package com.fastlan.qingzhou.backend
 
 import com.fastlan.qingzhou.backend.model.DevicePlatform
+import com.fastlan.qingzhou.backend.model.FileContentSource
+import com.fastlan.qingzhou.backend.model.FileVisibility
 import com.fastlan.qingzhou.backend.model.DiscoveredDevice
 import com.fastlan.qingzhou.backend.model.LocalDevice
 import com.fastlan.qingzhou.backend.model.ServiceState
@@ -96,7 +98,7 @@ class EngineHttpTest {
             val payload = ByteArray(2048) { (it % 251).toByte() }
             val modifiedAt = 1_760_000_000_000L
             val source = BytesSource("../../docs/报告.pdf", data = payload, modifiedAtEpochMillis = modifiedAt)
-            val info = pair.engineA.publish(source)
+            val info = pair.engineA.publishForTest(source)
             assertEquals("报告.pdf", info.name)
 
             val device = httpGet("${pair.urlA}/api/v1/device")
@@ -107,7 +109,7 @@ class EngineHttpTest {
             assertEquals(pair.engineA.localDevice.deviceId, jsonField(deviceText, "deviceId"))
             assertEquals("PC-A", jsonField(deviceText, "deviceName"))
             assertEquals("android", jsonField(deviceText, "platform"))
-            assertEquals("0.1.6", jsonField(deviceText, "appVersion"))
+            assertEquals("0.1.7", jsonField(deviceText, "appVersion"))
             assertFalse(deviceText.contains("httpPort"))
             assertFalse(deviceText.contains("content://"))
 
@@ -164,7 +166,7 @@ class EngineHttpTest {
         try {
             val data = ByteArray(700_000) { ((it * 7 + 3) and 0xFF).toByte() }
             val source = BytesSource("video.bin", data = data, chunkSize = 100_000)
-            pair.engineA.publish(source)
+            pair.engineA.publishForTest(source)
 
             // Listing must not open the file.
             assertEquals(200, httpGet("${pair.urlA}/api/v1/files").statusCode())
@@ -203,7 +205,7 @@ class EngineHttpTest {
                 modifiedAtEpochMillis = null,
                 declaredLength = null
             )
-            pair.engineA.publish(source)
+            pair.engineA.publishForTest(source)
 
             val listing = httpGet("${pair.urlA}/api/v1/files").body().toString(Charsets.UTF_8)
             assertTrue(listing, listing.contains("\"size\":null"))
@@ -227,7 +229,7 @@ class EngineHttpTest {
         val pair = startPair()
         try {
             val broken = BytesSource("missing.pdf", data = ByteArray(10), failOpen = true)
-            pair.engineA.publish(broken)
+            pair.engineA.publishForTest(broken)
             val response = httpGet("${pair.urlA}/api/v1/files/${broken.fileId}/content")
             assertEquals(500, response.statusCode())
             assertTrue(response.headers().firstValue("Content-Type").orElse("").startsWith("application/json"))
@@ -253,7 +255,7 @@ class EngineHttpTest {
                 failReadAfter = 300_000,
                 chunkSize = 64 * 1024
             )
-            pair.engineA.publish(failing)
+            pair.engineA.publishForTest(failing)
             val failed = try {
                 httpGet("${pair.urlA}/api/v1/files/${failing.fileId}/content")
                 false
@@ -271,7 +273,7 @@ class EngineHttpTest {
 
             // Pair lock was released: a healthy file can be served immediately afterwards.
             val healthy = BytesSource("ok.bin", data = ByteArray(1234) { 9 })
-            pair.engineA.publish(healthy)
+            pair.engineA.publishForTest(healthy)
             val ok = httpGet("${pair.urlA}/api/v1/files/${healthy.fileId}/content")
             assertEquals(200, ok.statusCode())
             assertEquals(1234, ok.body().size)
@@ -293,7 +295,7 @@ class EngineHttpTest {
                 holdAfterBytes = 64 * 1024,
                 holdLatch = release
             )
-            pair.engineA.publish(slow)
+            pair.engineA.publishForTest(slow)
 
             val firstFuture = rawHttp.sendAsync(
                 HttpRequest.newBuilder(java.net.URI.create("${pair.urlA}/api/v1/files/${slow.fileId}/content"))
@@ -329,7 +331,7 @@ class EngineHttpTest {
                 holdLatch = release2
             )
             val cancelId = cancelSource.fileId
-            pair.engineA.publish(cancelSource)
+            pair.engineA.publishForTest(cancelSource)
             val cancelFuture = rawHttp.sendAsync(
                 HttpRequest.newBuilder(java.net.URI.create("${pair.urlA}/api/v1/files/$cancelId/content"))
                     .GET().timeout(java.time.Duration.ofSeconds(15)).build(),
@@ -354,7 +356,7 @@ class EngineHttpTest {
             }
             // A fresh transfer from the same host is accepted after cancellation.
             val healthy = BytesSource("after-cancel.bin", data = ByteArray(64) { 1 })
-            pair.engineA.publish(healthy)
+            pair.engineA.publishForTest(healthy)
             assertEquals(200, httpGet("${pair.urlA}/api/v1/files/${healthy.fileId}/content").statusCode())
         } finally {
             pair.shutdown()
@@ -377,7 +379,7 @@ class EngineHttpTest {
         engine.startForeground()
         try {
             val source = BytesSource("file.txt", data = ByteArray(100) { 1 })
-            engine.publish(source)
+            engine.publishForTest(source)
             val port = engine.status.value.httpPort!!
             for (url in listOf(
                 "http://127.0.0.1:$port/api/v1/device",
@@ -408,8 +410,8 @@ class EngineHttpTest {
         try {
             val data = ByteArray(500_000) { ((it * 3) and 0xFF).toByte() }
             val source = BytesSource("报告.pdf", data = data, chunkSize = 64 * 1024)
-            val published = pair.engineA.publish(source)
-            assertTrue(pair.engineB.publish(BytesSource("local.txt", data = ByteArray(5))).name == "local.txt")
+            val published = pair.engineA.publishForTest(source)
+            assertTrue(pair.engineB.publishForTest(BytesSource("local.txt", data = ByteArray(5))).name == "local.txt")
             pair.storeB.existingNames += "报告.pdf"
 
             val listed = pair.engineB.listRemoteFiles(pair.engineA.localDevice.deviceId)
@@ -491,7 +493,7 @@ class EngineHttpTest {
         val pair = startPair()
         try {
             val source = BytesSource("big.dat", data = ByteArray(1_000_000) { 3 }, chunkSize = 64 * 1024)
-            pair.engineA.publish(source)
+            pair.engineA.publishForTest(source)
             pair.storeB.failAfterBytes = 200_000
 
             val outcome = pair.engineB.downloadRemoteFile(pair.engineA.localDevice.deviceId, source.fileId, source.name, source.sizeBytes)
@@ -543,7 +545,7 @@ class EngineHttpTest {
                 chunkSize = 64 * 1024,
                 chunkDelayMillis = 1
             )
-            pair.engineA.publish(source)
+            pair.engineA.publishForTest(source)
             pair.storeB.gateWrites = CompletableDeferred()
 
             val deferred = async(Dispatchers.Default) {
@@ -577,7 +579,7 @@ class EngineHttpTest {
             // Sender pair lock released and receiver works again.
             pair.storeB.gateWrites = null
             val healthy = BytesSource("small.txt", data = ByteArray(1000) { 8 })
-            pair.engineA.publish(healthy)
+            pair.engineA.publishForTest(healthy)
             val retry = pair.engineB.downloadRemoteFile(pair.engineA.localDevice.deviceId, healthy.fileId, healthy.name, healthy.sizeBytes)
             assertTrue("unexpected $retry", retry is TransferOutcome.Completed)
         } finally {
@@ -601,7 +603,7 @@ class EngineHttpTest {
                 chunkSize = 64 * 1024,
                 chunkDelayMillis = 1
             )
-            val published = pair.engineA.publish(source)
+            val published = pair.engineA.publishForTest(source)
             pair.storeB.gateWrites = CompletableDeferred()
             val deferred = async(Dispatchers.Default) {
                 pair.engineB.downloadRemoteFile(pair.engineA.localDevice.deviceId, published.fileId, published.name, published.sizeBytes)
@@ -682,7 +684,7 @@ class EngineHttpTest {
             assertNotNull(oldOfferId)
 
             val healthy = BytesSource("fresh.txt", data = ByteArray(2048) { 4 })
-            val fresh = pair.engineA.publish(healthy)
+            val fresh = pair.engineA.publishForTest(healthy)
             val retry = pair.engineB.downloadRemoteFile(pair.engineA.localDevice.deviceId, fresh.fileId, fresh.name, fresh.sizeBytes)
             assertTrue("unexpected $retry", retry is TransferOutcome.Completed)
             assertEquals(1, pair.storeB.committedCount())
@@ -756,4 +758,7 @@ class EngineHttpTest {
         assertEquals(256 * 1024, ok.transferBufferBytes)
         assertEquals(250L, ok.progressIntervalMillis)
     }
+
+    private fun QingzhouEngine.publishForTest(source: FileContentSource) =
+        publish(source, FileVisibility.PUBLIC)
 }

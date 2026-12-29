@@ -264,9 +264,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Retries starting the LAN share through the foreground service (also restarts it if stopped). */
+    /** User taps "开启共享"/"重试": clears the manual-stop flag and starts the foreground service. */
     fun retryStart() {
-        QingzhouShareService.start(getApplication())
+        QingzhouShareService.startManually(getApplication())
+    }
+
+    /** User taps "停止共享": stops the foreground service and keeps it off until manually started. */
+    fun stopSharing() {
+        QingzhouShareService.stop(getApplication())
     }
 
     /** Registers one or more SAF documents; each is published independently. */

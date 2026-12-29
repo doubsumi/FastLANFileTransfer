@@ -333,7 +333,9 @@ fun QingzhouApp(
                             onBack = { subPage = null },
                             onSelectFiles = { onSelectFiles(FileVisibility.PUBLIC) },
                             onCopyLink = viewModel::copyBrowserLink,
-                            onDownload = viewModel::downloadPublicFiles
+                            onDownload = viewModel::downloadPublicFiles,
+                            onStartSharing = viewModel::retryStart,
+                            onStopSharing = viewModel::stopSharing
                         )
                         is SubPage.DeviceFiles -> DeviceFilesPage(
                             state = remoteBrowser?.takeIf { it.device.id == sub.deviceId },
@@ -361,7 +363,11 @@ fun QingzhouApp(
                     } else if (status.state == ServiceState.UNAVAILABLE) {
                         StatusBanner(status.message, viewModel::retryStart)
                     } else if (offlineBanner) {
-                        StatusBanner("局域网共享已停止，附近设备无法访问公共频道", viewModel::retryStart)
+                        StatusBanner(
+                            "局域网共享已停止，附近设备无法访问公共频道",
+                            viewModel::retryStart,
+                            actionLabel = "开启共享"
+                        )
                     }
                     when (tab) {
                         MainTab.CONVERSATIONS -> ConversationsPage(
@@ -733,7 +739,7 @@ private fun PermissionBanner(onRequestPermission: () -> Unit) {
 }
 
 @Composable
-private fun StatusBanner(message: String?, onRetry: () -> Unit) {
+private fun StatusBanner(message: String?, onRetry: () -> Unit, actionLabel: String = "重试") {
     Card(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
         shape = InfoShape,
@@ -748,7 +754,7 @@ private fun StatusBanner(message: String?, onRetry: () -> Unit) {
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 modifier = Modifier.weight(1f)
             )
-            TextButton(onClick = onRetry) { Text("重试", color = MaterialTheme.colorScheme.onErrorContainer) }
+            TextButton(onClick = onRetry) { Text(actionLabel, color = MaterialTheme.colorScheme.onErrorContainer) }
         }
     }
 }
@@ -951,7 +957,9 @@ private fun PublicChannelPage(
     onBack: () -> Unit,
     onSelectFiles: () -> Unit,
     onCopyLink: (String?) -> Unit,
-    onDownload: (List<PublicChannelItem>) -> Unit
+    onDownload: (List<PublicChannelItem>) -> Unit,
+    onStartSharing: () -> Unit,
+    onStopSharing: () -> Unit
 ) {
     val allSelected = items.isNotEmpty() && selected.size == items.size
     Column(Modifier.fillMaxSize()) {
@@ -960,6 +968,12 @@ private fun PublicChannelPage(
             subtitle = "$deviceName · 点击面板空白处或「上传文件」公开本机文件",
             onBack = onBack,
             actions = {
+                if (status.state == ServiceState.ONLINE) {
+                    CapsuleActionButton("停止共享", Icons.Outlined.Public, compact = true) { onStopSharing() }
+                } else {
+                    CapsuleActionButton("开启共享", Icons.Outlined.Public, compact = true) { onStartSharing() }
+                }
+                Spacer(Modifier.width(8.dp))
                 CapsuleActionButton("复制链接", Icons.Outlined.Link, compact = true) { onCopyLink(null) }
             }
         )
@@ -1580,7 +1594,7 @@ private fun SettingsDrawer(
                     Text("局域网共享", style = MaterialTheme.typography.titleLarge)
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "退到后台或锁屏后，轻舟会保持公共频道在线，同一局域网的设备可通过浏览器访问；访问地址与「停止共享」在通知栏中。",
+                        "退到后台或锁屏后，轻舟会保持公共频道在线，同一局域网的设备可通过浏览器访问；切换网络后共享会自动停止，需在公共频道页手动点击「开启共享」。访问地址与「停止共享」在通知栏中。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1594,7 +1608,7 @@ private fun SettingsDrawer(
                         Column(Modifier.fillMaxWidth().padding(16.dp)) {
                             Text("关于", style = MaterialTheme.typography.titleLarge)
                             Spacer(Modifier.height(12.dp))
-                            AboutRow("版本号", "V0.1.6")
+                            AboutRow("版本号", "V0.1.7")
                             AboutRow("作者", "南黎之风")
                             AboutRow("网址", "https://notos.space") {
                                 runCatching {

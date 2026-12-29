@@ -344,7 +344,7 @@
   function errorMessageFrom(xhr) {
     var payload = parseJsonSafe(xhr.responseText);
     if (payload && payload.error && payload.error.message) return payload.error.message;
-    if (xhr.status === 413) return "文件过大，无法上传";
+    if (xhr.status === 429) return "请求过于频繁，请稍后重试";
     if (xhr.status === 415) return "当前浏览器或文件类型不受支持";
     if (xhr.status === 403) return "仅允许同一局域网设备访问";
     if (xhr.status === 503) return "设备暂时不可用，请稍后重试";

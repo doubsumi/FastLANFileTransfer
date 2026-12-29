@@ -1,5 +1,6 @@
 package com.fastlan.qingzhou.backend
 
+import com.fastlan.qingzhou.backend.model.FileVisibility
 import com.fastlan.qingzhou.backend.model.TransferOutcome
 import com.fastlan.qingzhou.backend.model.TransferPhase
 import com.fastlan.qingzhou.backend.protocol.Protocol
@@ -46,7 +47,7 @@ class StreamingPerformanceTest {
         val store = VerifyingReceiveStore(total)
         withPair(Protocol.RECOMMENDED_TRANSFER_BUFFER_BYTES, store) { sender, receiver ->
             val source = PatternSource("large-payload.bin", total)
-            val published = sender.publish(source)
+            val published = sender.publish(source, FileVisibility.PUBLIC)
             val started = System.nanoTime()
             val outcome = receiver.downloadRemoteFile(sender.localDevice.deviceId, published.fileId, published.name, published.sizeBytes)
             val elapsedMillis = (System.nanoTime() - started) / 1_000_000
@@ -82,7 +83,7 @@ class StreamingPerformanceTest {
         // One global warm-up pair so JIT and Ktor class loading do not favour later buffer sizes.
         withPair(Protocol.RECOMMENDED_TRANSFER_BUFFER_BYTES, CountingReceiveStore()) { sender, receiver ->
             val warmSource = PatternSource("global-warmup.bin", 32L * mib)
-            val warmPublished = sender.publish(warmSource)
+            val warmPublished = sender.publish(warmSource, FileVisibility.PUBLIC)
             val outcome = receiver.downloadRemoteFile(sender.localDevice.deviceId, warmPublished.fileId, warmPublished.name, warmPublished.sizeBytes)
             assertTrue(outcome is TransferOutcome.Completed)
         }
@@ -91,10 +92,10 @@ class StreamingPerformanceTest {
             val store = CountingReceiveStore()
             withPair(bufferSize, store) { sender, receiver ->
                 val source = PatternSource("bench.bin", payload)
-                val published = sender.publish(source)
+                val published = sender.publish(source, FileVisibility.PUBLIC)
                 // Warm up connection pools and JIT once per buffer size (first 8 MiB not measured).
                 val warmup = PatternSource("warmup.bin", 8L * mib)
-                val warmupPublished = sender.publish(warmup)
+                val warmupPublished = sender.publish(warmup, FileVisibility.PUBLIC)
                 val warm = receiver.downloadRemoteFile(sender.localDevice.deviceId, warmupPublished.fileId, warmupPublished.name, warmupPublished.sizeBytes)
                 assertTrue(warm is TransferOutcome.Completed)
 

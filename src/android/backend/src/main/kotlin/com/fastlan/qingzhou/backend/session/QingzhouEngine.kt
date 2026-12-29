@@ -43,6 +43,7 @@ import com.fastlan.qingzhou.backend.protocol.OfferRequestDto
 import com.fastlan.qingzhou.backend.protocol.Protocol
 import com.fastlan.qingzhou.backend.protocol.UserMessages
 import com.fastlan.qingzhou.backend.transfer.FileNamePolicy
+import com.fastlan.qingzhou.backend.transfer.InviteCrypto
 import com.fastlan.qingzhou.backend.transfer.TransferBoard
 import com.fastlan.qingzhou.backend.transfer.TransferControl
 import kotlinx.coroutines.CancellationException
@@ -179,6 +180,18 @@ class QingzhouEngine(
     private val publicUploadLock = Any()
     private val publicUploadSources = LinkedHashMap<String, FileContentSource>()
     private val _publicUploads = MutableStateFlow<List<SharedFileInfo>>(emptyList())
+
+    private data class Invite(val fileId: String, val targetAddress: String, val expiresAtEpochMillis: Long)
+
+    private val inviteLock = Any()
+    private val invites = HashMap<String, Invite>()
+
+    private fun pruneInvitesLocked(now: Long) {
+        val iterator = invites.entries.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next().value.expiresAtEpochMillis < now) iterator.remove()
+        }
+    }
 
     /** Browser-uploaded files: exposed only on the public channel, never in the published list. */
     val publicUploads: StateFlow<List<SharedFileInfo>> = _publicUploads.asStateFlow()
@@ -327,9 +340,6 @@ class QingzhouEngine(
 
     fun isOnline(): Boolean = _status.value.state == ServiceState.ONLINE
 
-    /** Upper bound applied to one browser upload; shared with the HTTP layer for early rejection. */
-    val maxBrowserUploadBytes: Long get() = config.maxBrowserUploadBytes
-
     /** Browser entry URL for the public channel while online, otherwise null. Memory-only. */
     fun browserUrl(): String? {
         if (_status.value.state != ServiceState.ONLINE) return null
@@ -460,6 +470,17 @@ class QingzhouEngine(
 
             cancelAllHandles()
             abortBrowserUploads()
+            // Browser uploads live only for the sharing session; stopping sharing removes them all.
+            // Only the dedicated public-upload store is touched; a shared fallback receive store
+            // keeps its user downloads intact.
+            if (publicUploadStore !== receiveStore) {
+                runCatching { publicUploadStore.cleanupOrphanedPending() }
+                    .onFailure { diagnostics.log("public upload cleanup failed: ${it.javaClass.simpleName}") }
+            }
+            synchronized(publicUploadLock) {
+                publicUploadSources.clear()
+                publicUploadSnapshotLocked()
+            }
 
             val currentServer = server
             server = null
@@ -511,6 +532,9 @@ class QingzhouEngine(
         val expiresAt = IsoTime.parseToMillis(dto.expiresAt) ?: throw ApiException(ErrorCode.INVALID_REQUEST, "邀请内容无效")
         val sourcePort = dto.sourceHttpPort ?: throw ApiException(ErrorCode.INVALID_REQUEST, "邀请内容无效")
         if (sourcePort !in 1..65535) throw ApiException(ErrorCode.INVALID_REQUEST, "邀请内容无效")
+        if (!InviteCrypto.isValidToken(dto.inviteToken)) {
+            throw ApiException(ErrorCode.INVALID_REQUEST, "邀请内容无效")
+        }
         val fileName = FileNamePolicy.sanitize(dto.fileName)
 
         synchronized(offerLock) {
@@ -553,7 +577,8 @@ class QingzhouEngine(
                 expiresAtEpochMillis = expiresAt,
                 sourceHttpPort = sourcePort,
                 sourceAddress = remoteAddress,
-                receivedAtEpochMillis = now
+                receivedAtEpochMillis = now,
+                inviteToken = dto.inviteToken
             )
             pendingOffers[dto.offerId] = offer
             putOfferHistoryLocked(dto.offerId, IncomingOfferState.WAITING_FOR_USER)
@@ -611,7 +636,14 @@ class QingzhouEngine(
         val pendingFailure = failure
         if (pendingFailure != null) return pendingFailure
         val offer = offerToDownload ?: return TransferOutcome.Failed(null, ErrorCode.INVALID_REQUEST, "邀请已失效")
-        return downloadRemoteFile(offer.sourceDeviceId, offer.fileId, offer.fileName, offer.fileSize, offer.offerId)
+        return downloadRemoteFile(
+            offer.sourceDeviceId,
+            offer.fileId,
+            offer.fileName,
+            offer.fileSize,
+            offer.offerId,
+            inviteToken = offer.inviteToken
+        )
     }
 
     /** User pressed "拒绝": closes the offer without any content request. */
@@ -644,6 +676,11 @@ class QingzhouEngine(
 
         val offerId = randomId()
         val expiresAt = clock() + config.offerTtlMillis
+        val inviteToken = InviteCrypto.newToken()
+        synchronized(inviteLock) {
+            pruneInvitesLocked(clock())
+            invites[inviteToken] = Invite(file.fileId, device.hostAddress, expiresAt)
+        }
         val outgoing = OutgoingOffer(
             offerId = offerId,
             targetDeviceId = device.deviceId,
@@ -664,14 +701,17 @@ class QingzhouEngine(
             fileName = file.name,
             fileSize = file.sizeBytes,
             expiresAt = IsoTime.format(expiresAt),
-            sourceHttpPort = port
+            sourceHttpPort = port,
+            inviteToken = inviteToken
         )
         try {
             httpClient.sendOffer(HttpEndpoint(device.hostAddress, device.httpPort), dto)
         } catch (e: CancellationException) {
+            removeInvite(inviteToken)
             updateOutgoing(offerId, OutgoingOfferStatus.FAILED, "发送已取消")
             throw e
         } catch (e: ApiException) {
+            removeInvite(inviteToken)
             val message = when {
                 e.errorCode == ErrorCode.INTERNAL_ERROR && e.userMessage == UserMessages.CONNECT_FAILED ->
                     UserMessages.OFFER_SEND_FAILED
@@ -680,6 +720,7 @@ class QingzhouEngine(
             updateOutgoing(offerId, OutgoingOfferStatus.FAILED, message)
             return OfferSendOutcome.Failed(e.errorCode, message)
         } catch (e: Exception) {
+            removeInvite(inviteToken)
             updateOutgoing(offerId, OutgoingOfferStatus.FAILED, UserMessages.OFFER_SEND_FAILED)
             return OfferSendOutcome.Failed(ErrorCode.INTERNAL_ERROR, UserMessages.OFFER_SEND_FAILED)
         }
@@ -691,9 +732,14 @@ class QingzhouEngine(
             } else false
         }
         if (!stillSending) {
+            removeInvite(inviteToken)
             return OfferSendOutcome.Failed(ErrorCode.OFFER_EXPIRED, "邀请已失效")
         }
         return OfferSendOutcome.Sent(offerId, expiresAt)
+    }
+
+    private fun removeInvite(token: String) {
+        synchronized(inviteLock) { invites.remove(token) }
     }
 
     /** Lists files published by a currently online peer. */
@@ -731,7 +777,8 @@ class QingzhouEngine(
         fileName: String,
         fileSize: Long?,
         offerId: String? = null,
-        publicContent: Boolean = false
+        publicContent: Boolean = false,
+        inviteToken: String? = null
     ): TransferOutcome {
         val state = _status.value.state
         if (state != ServiceState.ONLINE) {
@@ -784,6 +831,7 @@ class QingzhouEngine(
                         endpoint = HttpEndpoint(device.hostAddress, device.httpPort),
                         fileId = fileId,
                         publicContent = publicContent,
+                        inviteToken = inviteToken,
                         createSink = { contentLength ->
                             control.updateTotalBytes(contentLength)
                             val pending = try {
@@ -877,10 +925,6 @@ class QingzhouEngine(
         if (declaredLength != null && declaredLength < 0L) {
             throw ApiException(ErrorCode.INVALID_REQUEST, "请求内容无效")
         }
-        val maxBytes = config.maxBrowserUploadBytes
-        if (declaredLength != null && declaredLength > maxBytes) {
-            throw ApiException(ErrorCode.FILE_TOO_LARGE)
-        }
         val safeName = FileNamePolicy.sanitize(rawName)
         val handle = BrowserUploadHandle()
         synchronized(browserUploadsLock) { browserUploads += handle }
@@ -917,9 +961,6 @@ class QingzhouEngine(
                 if (count == 0) continue
                 if (count < 0 || count > buffer.size) {
                     throw ApiException(ErrorCode.INTERNAL_ERROR, "上传数据异常")
-                }
-                if (total + count > maxBytes) {
-                    throw ApiException(ErrorCode.FILE_TOO_LARGE)
                 }
                 if (declaredLength != null && total + count > declaredLength) {
                     throw ApiException(ErrorCode.INVALID_REQUEST, "上传内容与声明长度不一致")
@@ -1033,28 +1074,54 @@ class QingzhouEngine(
     internal suspend fun prepareUpload(
         fileId: String,
         remoteHostAddress: String,
-        publicOnly: Boolean = false
+        publicOnly: Boolean = false,
+        inviteToken: String? = null
     ): PreparedUpload {
         if (!isOnline()) {
             val state = _status.value.state
             throw if (state == ServiceState.OFFLINE) ApiException(ErrorCode.DEVICE_OFFLINE) else
                 ApiException(ErrorCode.SERVICE_UNAVAILABLE)
         }
-        val source = run {
+        var encryptToken: String? = null
+        val source = if (publicOnly) {
+            // Public channel: published public files and browser uploads, plaintext, no invitation.
             val published = synchronized(publishedLock) {
                 val entry = sources[fileId]
-                if (entry != null && (!publicOnly || entry.visibility == FileVisibility.PUBLIC)) entry.source else null
+                if (entry != null && entry.visibility == FileVisibility.PUBLIC) entry.source else null
             }
-            if (published != null) published
-            else if (publicOnly) synchronized(publicUploadLock) { publicUploadSources[fileId] }
-            else null
-        } ?: throw ApiException(ErrorCode.FILE_NOT_FOUND)
+            val found = published ?: synchronized(publicUploadLock) { publicUploadSources[fileId] }
+            found ?: throw ApiException(ErrorCode.FILE_NOT_FOUND)
+        } else if (inviteToken != null) {
+            // Invitation download: token must exist for this file, target the requesting address and
+            // not be expired. Payload is encrypted with the token-derived AES-CTR stream.
+            val valid = synchronized(inviteLock) {
+                val now = clock()
+                pruneInvitesLocked(now)
+                val invite = invites[inviteToken]
+                invite != null && invite.fileId == fileId &&
+                    invite.targetAddress == remoteHostAddress && invite.expiresAtEpochMillis >= now
+            }
+            if (!valid) throw ApiException(ErrorCode.INVITE_INVALID)
+            val published = synchronized(publishedLock) { sources[fileId]?.source }
+                ?: throw ApiException(ErrorCode.FILE_NOT_FOUND)
+            encryptToken = inviteToken
+            published
+        } else {
+            // Non-public endpoint without an invitation: only public files may be fetched (for
+            // device-detail downloads); private files require an invitation token.
+            val entry = synchronized(publishedLock) { sources[fileId] }
+                ?: throw ApiException(ErrorCode.FILE_NOT_FOUND)
+            if (entry.visibility != FileVisibility.PUBLIC) throw ApiException(ErrorCode.INVITE_INVALID)
+            entry.source
+        }
         val transferId = randomId()
         if (!acquirePair(remoteHostAddress, transferId)) {
             throw ApiException(ErrorCode.TRANSFER_IN_PROGRESS, "对方正在传输其他文件，请稍后再试")
         }
         val stream: ContentStream = try {
-            source.open()
+            val opened = source.open()
+            val tokenForEncryption = encryptToken
+            if (tokenForEncryption != null) InviteCrypto.encryptingStream(opened, tokenForEncryption, fileId) else opened
         } catch (e: CancellationException) {
             releasePair(remoteHostAddress, transferId)
             throw e

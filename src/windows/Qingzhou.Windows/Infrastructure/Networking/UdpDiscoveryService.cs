@@ -66,7 +66,7 @@ public sealed class UdpDiscoveryService : IDeviceDiscovery
     {
         var udp = client;
         if (udp is null) return;
-        var payload = JsonSerializer.Serialize(new { messageType = "presence", protocolVersion = 1, deviceId, deviceName, platform = "windows", httpPort, appVersion = "0.1.6" });
+        var payload = JsonSerializer.Serialize(new { messageType = "presence", protocolVersion = 1, deviceId, deviceName, platform = "windows", httpPort, appVersion = "0.1.7" });
         var bytes = Encoding.UTF8.GetBytes(payload);
         var targets = GetBroadcastTargets();
         if (targets.Count == 0) targets = [new IPEndPoint(IPAddress.Broadcast, DiscoveryPort)];

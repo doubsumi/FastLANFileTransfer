@@ -14,11 +14,13 @@ import com.fastlan.qingzhou.backend.protocol.Protocol
 import com.fastlan.qingzhou.backend.protocol.ProtocolJson
 import com.fastlan.qingzhou.backend.protocol.UserMessages
 import com.fastlan.qingzhou.backend.transfer.FileNamePolicy
+import com.fastlan.qingzhou.backend.transfer.InviteCrypto
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.HttpTimeoutConfig
 import io.ktor.client.request.get
+import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -41,6 +43,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import javax.crypto.Cipher
 
 /**
  * Streaming HTTP/1.1 client for peers' `/api/v1` endpoints, built on Ktor Client CIO.
@@ -130,6 +133,7 @@ class LanHttpClient(
         endpoint: HttpEndpoint,
         fileId: String,
         publicContent: Boolean = false,
+        inviteToken: String? = null,
         createSink: suspend (contentLength: Long?) -> DownloadSink
     ): DownloadedTransfer {
         require(fileId.isNotBlank()) { "fileId must not be blank" }
@@ -137,7 +141,10 @@ class LanHttpClient(
         val url = "${endpoint.baseUrl}${Protocol.API_PREFIX}$path/${fileId.encodeURLPathPart()}/content"
         var streamingStarted = false
         try {
-            return client.prepareGet(url).execute { response ->
+            val request = client.prepareGet(url) {
+                if (!publicContent && inviteToken != null) header(Protocol.HEADER_INVITE, inviteToken)
+            }
+            return request.execute { response ->
                 if (!response.status.isSuccess()) throw responseToException(response)
 
                 val mediaType = response.contentType()?.withoutParameters()
@@ -163,13 +170,28 @@ class LanHttpClient(
 
                 val channel = response.bodyAsChannel()
                 val buffer = ByteArray(bufferBytes) // one buffer per download, reused until EOF
+                val decipher: Cipher? = if (!publicContent && inviteToken != null) {
+                    InviteCrypto.cipherFor(inviteToken, fileId, Cipher.DECRYPT_MODE)
+                } else {
+                    null
+                }
+                val plain = if (decipher != null) ByteArray(bufferBytes) else null
                 var total = 0L
                 while (true) {
                     val read = channel.readAvailable(buffer, 0, buffer.size)
                     if (read == -1) break
                     if (read == 0) continue
                     try {
-                        sink.write(buffer, 0, read)
+                        if (decipher == null || plain == null) {
+                            sink.write(buffer, 0, read)
+                            total += read
+                        } else {
+                            val produced = decipher.update(buffer, 0, read, plain, 0)
+                            if (produced > 0) {
+                                sink.write(plain, 0, produced)
+                                total += produced
+                            }
+                        }
                     } catch (e: DestinationUnavailableException) {
                         throw e
                     } catch (e: CancellationException) {
@@ -177,7 +199,13 @@ class LanHttpClient(
                     } catch (e: Exception) {
                         throw ApiException(ErrorCode.DESTINATION_UNAVAILABLE, UserMessages.DESTINATION_UNAVAILABLE, cause = e)
                     }
-                    total += read
+                }
+                if (decipher != null) {
+                    val tail = decipher.doFinal()
+                    if (tail.isNotEmpty()) {
+                        sink.write(tail, 0, tail.size)
+                        total += tail.size
+                    }
                 }
                 if (contentLength != null && total != contentLength) {
                     throw IOException("content length mismatch: expected $contentLength, got $total")

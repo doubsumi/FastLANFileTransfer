@@ -19,15 +19,12 @@ data class BackendConfig(
     val httpConnectTimeoutMillis: Long = 5_000L,
     val httpSocketTimeoutMillis: Long = 60_000L,
     val httpJsonTimeoutMillis: Long = 10_000L,
-    /** Maximum size of a single browser upload streamed into the receive directory. */
-    val maxBrowserUploadBytes: Long = Protocol.MAX_BROWSER_UPLOAD_BYTES,
     val discovery: DiscoveryConfig = DiscoveryConfig()
 ) {
     init {
         require(transferBufferBytes >= 4 * 1024) { "transferBufferBytes too small" }
         require(progressIntervalMillis >= 250L) { "progressIntervalMillis must keep UI updates <= 4/s" }
         require(offerTtlMillis in 1..maxOfferLifetimeMillis) { "offerTtlMillis out of range" }
-        require(maxBrowserUploadBytes > 0L) { "maxBrowserUploadBytes must be positive" }
     }
 }
 

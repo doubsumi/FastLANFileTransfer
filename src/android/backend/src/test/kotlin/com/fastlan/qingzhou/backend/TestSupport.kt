@@ -489,11 +489,12 @@ fun offerJson(
     fileSize: Long? = 1024L,
     expiresAt: String = com.fastlan.qingzhou.backend.protocol.IsoTime.format(System.currentTimeMillis() + 60_000),
     sourceHttpPort: Int? = 1,
+    inviteToken: String = "a".repeat(64),
     extra: String = ""
 ): String {
     val sizeField = if (fileSize == null) "null" else fileSize.toString()
     val portField = if (sourceHttpPort == null) "null" else sourceHttpPort.toString()
-    return """{"offerId":"$offerId","sourceDeviceId":"$sourceDeviceId","sourceDeviceName":"$sourceDeviceName","fileId":"$fileId","fileName":"$fileName","fileSize":$sizeField,"expiresAt":"$expiresAt","sourceHttpPort":$portField$extra}"""
+    return """{"offerId":"$offerId","sourceDeviceId":"$sourceDeviceId","sourceDeviceName":"$sourceDeviceName","fileId":"$fileId","fileName":"$fileName","fileSize":$sizeField,"expiresAt":"$expiresAt","sourceHttpPort":$portField,"inviteToken":"$inviteToken"$extra}"""
 }
 
 fun jsonField(json: String, field: String): String? {

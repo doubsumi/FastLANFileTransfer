@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
@@ -53,6 +54,7 @@ class QingzhouShareService : Service() {
     private var connectivity: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var callbacksReadyAtMillis = 0L
+    private var stopping = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -64,9 +66,21 @@ class QingzhouShareService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopSharing()
+            ShareControl.setRequiresManualStart(this, true)
+            cancelStoppedNotification()
+            if (active) {
+                stopSharing()
+            } else {
+                scope.launch {
+                    runCatching { backend.stopToBackground() }
+                    stopSelf()
+                }
+            }
             return START_NOT_STICKY
         }
+        ShareControl.setRequiresManualStart(this, false)
+        cancelStoppedNotification()
+        stopping = false
         if (!active) {
             active = true
             startForegroundCompat(buildNotification(backend.status.value))
@@ -95,11 +109,13 @@ class QingzhouShareService : Service() {
     }
 
     private fun stopSharing() {
+        ShareControl.setRequiresManualStart(this, true)
         if (!active) {
             stopSelf()
             return
         }
         active = false
+        stopping = true
         statusJob?.cancel()
         restartJob?.cancel()
         scope.launch {
@@ -219,7 +235,11 @@ class QingzhouShareService : Service() {
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = scheduleRebind()
         }
         networkCallback = callback
-        runCatching { cm.registerNetworkCallback(NetworkRequest.Builder().build(), callback) }
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
+        runCatching { cm.registerNetworkCallback(request, callback) }
     }
 
     private fun unregisterNetworkCallback() {
@@ -232,39 +252,104 @@ class QingzhouShareService : Service() {
 
     private fun scheduleRebind() {
         scope.launch {
-            if (!active) return@launch
+            if (!active || stopping) return@launch
             if (SystemClock.elapsedRealtime() < callbacksReadyAtMillis) return@launch
             restartJob?.cancel()
             restartJob = launch {
                 delay(900L)
-                if (!active) return@launch
-                if (backend.status.value.state == ServiceState.STARTING) return@launch
-                backend.restartForNetworkChange()
+                if (!active || stopping) return@launch
+                // A network switch must never silently keep (or re-open) sharing on a new network:
+                // stop completely and wait for the user to tap "开启共享" again.
+                stopForNetworkChange()
             }
         }
+    }
+
+    private fun stopForNetworkChange() {
+        if (!active || stopping) return
+        stopping = true
+        active = false
+        ShareControl.setRequiresManualStart(this, true)
+        statusJob?.cancel()
+        restartJob?.cancel()
+        scope.launch {
+            runCatching { backend.stopToBackground() }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            postStoppedNotification()
+            stopSelf()
+        }
+    }
+
+    private fun postStoppedNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_share)
+            .setContentTitle("轻舟 · 浏览器共享已停止")
+            .setContentText("网络已变化，点击打开轻舟并手动开启共享")
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(openAppIntent())
+            .build()
+        runCatching { manager.notify(NOTIFICATION_STOPPED_ID, notification) }
+    }
+
+    private fun cancelStoppedNotification() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching { manager.cancel(NOTIFICATION_STOPPED_ID) }
     }
 
     companion object {
         private const val CHANNEL_ID = "qingzhou_share"
         private const val NOTIFICATION_ID = 45871
+        private const val NOTIFICATION_STOPPED_ID = 45872
         private const val ACTION_START = "com.fastlan.qingzhou.action.START_SHARE"
         private const val ACTION_STOP = "com.fastlan.qingzhou.action.STOP_SHARE"
 
-        /** Starts (or keeps) the LAN share running and shows the ongoing notification. */
-        fun start(context: Context) {
+        /**
+         * Starts sharing automatically when the app is opened, unless the user (or a network
+         * change) stopped it — in that case it stays off until [startManually] is called.
+         */
+        fun startIfAllowed(context: Context): Boolean {
             val appContext = context.applicationContext
+            if (ShareControl.requiresManualStart(appContext)) return false
+            startService(appContext)
+            return true
+        }
+
+        /** User explicitly tapped "开启共享"/"重试": clear the stopped flag and start. */
+        fun startManually(context: Context) {
+            val appContext = context.applicationContext
+            ShareControl.setRequiresManualStart(appContext, false)
+            cancelStoppedNotification(appContext)
+            startService(appContext)
+        }
+
+        private fun startService(appContext: Context) {
             val intent = Intent(appContext, QingzhouShareService::class.java).setAction(ACTION_START)
             runCatching { ContextCompat.startForegroundService(appContext, intent) }
         }
 
-        /** Stops sharing from app code (the notification action uses the same service action). */
+        /** User stopped sharing in-app or from the notification action. */
         fun stop(context: Context) {
             val appContext = context.applicationContext
+            ShareControl.setRequiresManualStart(appContext, true)
             runCatching {
                 appContext.startService(
                     Intent(appContext, QingzhouShareService::class.java).setAction(ACTION_STOP)
                 )
             }
+        }
+
+        private fun cancelStoppedNotification(context: Context) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            runCatching { manager.cancel(NOTIFICATION_STOPPED_ID) }
         }
     }
 }

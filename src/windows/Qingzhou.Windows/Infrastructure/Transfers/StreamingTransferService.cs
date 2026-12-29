@@ -15,10 +15,18 @@ public sealed class StreamingTransferService : ITransferService
         this.fileStore = fileStore;
     }
 
+    public IAsyncEnumerable<TransferProgress> DownloadAsync(
+        Uri contentUri,
+        string fileName,
+        CancellationToken cancellationToken) =>
+        DownloadAsync(contentUri, fileName, cancellationToken, null, null);
+
     public async IAsyncEnumerable<TransferProgress> DownloadAsync(
         Uri contentUri,
         string fileName,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken,
+        string? inviteToken,
+        Guid? inviteFileId)
     {
         var transferId = Guid.NewGuid();
         var partPath = await fileStore.CreatePartAsync(fileName, cancellationToken);
@@ -26,9 +34,17 @@ public sealed class StreamingTransferService : ITransferService
 
         try
         {
-            using var response = await httpClient.GetAsync(contentUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var request = new HttpRequestMessage(HttpMethod.Get, contentUri);
+            if (!string.IsNullOrEmpty(inviteToken))
+            {
+                request.Headers.TryAddWithoutValidation("X-Qingzhou-Invite", inviteToken);
+            }
+            using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             response.EnsureSuccessStatusCode();
-            await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
+            await using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            await using var input = !string.IsNullOrEmpty(inviteToken) && inviteFileId is Guid inviteFile
+                ? InviteCrypto.CreateDecryptingStream(responseStream, inviteToken, inviteFile)
+                : responseStream;
             var buffer = new byte[256 * 1024];
             var total = 0L;
             var length = response.Content.Headers.ContentLength;

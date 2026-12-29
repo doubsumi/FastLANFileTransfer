@@ -119,8 +119,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startSharing() {
-        QingzhouShareService.start(this)
-        requestNotificationPermissionIfNeeded()
+        val started = QingzhouShareService.startIfAllowed(this)
+        if (started) requestNotificationPermissionIfNeeded()
     }
 
     private fun requestNotificationPermissionIfNeeded() {

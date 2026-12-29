@@ -11,6 +11,9 @@ build/
 local.properties
 dist/
 
+# 本地邀请加密密钥（官方构建用，不提交）
+InviteKey.local.txt
+
 # 本地工作记录
 .workbuddy/
 

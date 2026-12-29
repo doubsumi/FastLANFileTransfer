@@ -56,7 +56,8 @@ data class OfferRequestDto(
     val fileName: String,
     val fileSize: Long? = null,
     val expiresAt: String,
-    val sourceHttpPort: Int? = null
+    val sourceHttpPort: Int? = null,
+    val inviteToken: String = ""
 )
 
 @Serializable
@@ -140,6 +141,7 @@ object ProtocolJson {
         val fileId = requiredString("fileId") ?: return null
         val fileName = requiredString("fileName") ?: return null
         val expiresAt = requiredString("expiresAt") ?: return null
+        val inviteToken = requiredString("inviteToken") ?: return null
         val (fileSizeOk, fileSize) = optionalInteger("fileSize")
         if (!fileSizeOk) return null
         val (portOk, portValue) = optionalInteger("sourceHttpPort")
@@ -153,7 +155,8 @@ object ProtocolJson {
             fileName = fileName,
             fileSize = fileSize,
             expiresAt = expiresAt,
-            sourceHttpPort = portValue?.toInt()
+            sourceHttpPort = portValue?.toInt(),
+            inviteToken = inviteToken
         )
     }
 

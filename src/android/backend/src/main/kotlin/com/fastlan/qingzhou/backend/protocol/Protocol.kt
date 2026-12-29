@@ -8,7 +8,7 @@ object Protocol {
     const val VERSION = 1
     const val DISCOVERY_PORT = 45870
     const val API_PREFIX = "/api/v1"
-    const val APP_VERSION = "0.1.6"
+    const val APP_VERSION = "0.1.7"
 
     const val PRESENCE_INTERVAL_MILLIS = 3_000L
     const val DEVICE_TIMEOUT_MILLIS = 10_000L
@@ -27,7 +27,10 @@ object Protocol {
     /** Browser uploads are raw binary streams; the name travels percent-encoded in X-File-Name. */
     const val HEADER_FILE_NAME = "X-File-Name"
     const val MAX_UPLOAD_HEADER_CHARS = 1024
-    const val MAX_BROWSER_UPLOAD_BYTES = 4L * 1024 * 1024 * 1024
+
+    /** Invitation bearer token for non-public file access; 32 random bytes as 64 lowercase hex chars. */
+    const val HEADER_INVITE = "X-Qingzhou-Invite"
+    const val INVITE_TOKEN_LENGTH = 64
 
     const val RECEIVE_RELATIVE_PATH = "Download/轻舟"
     const val RECEIVE_LOCATION_LABEL = "下载/轻舟"
@@ -44,6 +47,8 @@ enum class ErrorCode(val wire: String, val httpStatus: Int, val userMessage: Str
     INVALID_REQUEST("INVALID_REQUEST", 400, "请求内容无效"),
     UNSUPPORTED_PROTOCOL("UNSUPPORTED_PROTOCOL", 400, "协议版本不受支持"),
     LAN_ACCESS_DENIED("LAN_ACCESS_DENIED", 403, "仅允许同一局域网设备访问"),
+    INVITE_INVALID("INVITE_INVALID", 403, "邀请无效或已过期"),
+    RATE_LIMITED("RATE_LIMITED", 429, "请求过于频繁，请稍后重试"),
     DEVICE_NOT_FOUND("DEVICE_NOT_FOUND", 404, "设备信息不可用"),
     FILE_NOT_FOUND("FILE_NOT_FOUND", 404, "文件不可用，请确认原文件仍存在"),
     DUPLICATE_OFFER("DUPLICATE_OFFER", 409, "该接收通知已处理"),

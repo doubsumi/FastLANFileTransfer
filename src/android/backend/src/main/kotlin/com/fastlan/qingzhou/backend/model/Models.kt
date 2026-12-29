@@ -71,7 +71,8 @@ data class IncomingOffer(
     val expiresAtEpochMillis: Long,
     val sourceHttpPort: Int,
     val sourceAddress: String,
-    val receivedAtEpochMillis: Long
+    val receivedAtEpochMillis: Long,
+    val inviteToken: String
 )
 
 enum class OutgoingOfferStatus { SENDING, WAITING_FOR_RECEIVER, EXPIRED, FAILED }

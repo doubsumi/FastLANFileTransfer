@@ -21,6 +21,43 @@ tasks.processResources {
     }
 }
 
+// Invite encryption derivation prefix comes from the repository root key file. An untracked
+// InviteKey.local.txt (gitignored) overrides the committed example InviteKey.txt for official
+// builds, so the official string never enters the repository.
+val inviteKeyRootDir = rootProject.projectDir.resolve("../..").canonicalFile
+val inviteKeyFile = File(inviteKeyRootDir, "InviteKey.local.txt").takeIf { it.isFile }
+    ?: File(inviteKeyRootDir, "InviteKey.txt")
+val generatedInviteKeyDir = layout.buildDirectory.dir("generated/source/inviteKey/kotlin")
+val generateInviteKey by tasks.registering {
+    inputs.file(inviteKeyFile)
+    outputs.dir(generatedInviteKeyDir)
+    doLast {
+        val keyLine = inviteKeyFile.readText(Charsets.UTF_8).trim()
+        check(keyLine.isNotEmpty() && '\n' !in keyLine && '\r' !in keyLine) {
+            "InviteKey file must contain exactly one non-empty line: ${inviteKeyFile.path}"
+        }
+        check(keyLine.all { it.code in 0x20..0x7E } && '"' !in keyLine && '\\' !in keyLine) {
+            "InviteKey must be printable ASCII without quotes or backslashes: ${inviteKeyFile.path}"
+        }
+        val pkgDir = generatedInviteKeyDir.get().asFile.resolve("com/fastlan/qingzhou/backend/transfer")
+        pkgDir.mkdirs()
+        File(pkgDir, "BuildInviteKey.kt").writeText(
+            "package com.fastlan.qingzhou.backend.transfer\n\n" +
+                "internal object BuildInviteKey {\n" +
+                "    const val DERIVATION_PREFIX = \"$keyLine\"\n" +
+                "}\n"
+        )
+    }
+}
+
+kotlin.sourceSets.named("main") {
+    kotlin.srcDir(generatedInviteKeyDir)
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    dependsOn(generateInviteKey)
+}
+
 dependencies {
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")

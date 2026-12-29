@@ -10,8 +10,11 @@
     <RootNamespace>Qingzhou.Windows</RootNamespace>
     <AssemblyTitle>轻舟</AssemblyTitle>
     <Product>轻舟 · 局域网互传</Product>
-    <Version>0.1.6</Version>
+    <Version>0.1.7</Version>
     <ApplicationIcon>Assets\qingzhou.ico</ApplicationIcon>
+    <InviteKeyRoot>$(MSBuildProjectDirectory)\..\..\..</InviteKeyRoot>
+    <InviteKeySourceFile>$(InviteKeyRoot)\InviteKey.txt</InviteKeySourceFile>
+    <InviteKeySourceFile Condition="Exists('$(InviteKeyRoot)\InviteKey.local.txt')">$(InviteKeyRoot)\InviteKey.local.txt</InviteKeySourceFile>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
@@ -23,4 +26,18 @@
     <EmbeddedResource Include="..\..\web\assets\logo.svg" LogicalName="web/assets/logo.svg" />
     <EmbeddedResource Include="..\..\web\assets\apple-touch-icon.png" LogicalName="web/assets/apple-touch-icon.png" />
   </ItemGroup>
+  <Target Name="GenerateInviteKeySource" BeforeTargets="BeforeCompile;CoreCompile">
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <ReadLinesFromFile File="$(InviteKeySourceFile)">
+      <Output TaskParameter="Lines" ItemName="_InviteKeyLines" />
+    </ReadLinesFromFile>
+    <PropertyGroup>
+      <InviteKeyPrefix>@(_InviteKeyLines)</InviteKeyPrefix>
+    </PropertyGroup>
+    <Error Condition="'$(InviteKeyPrefix)' == ''" Text="InviteKey file is empty: $(InviteKeySourceFile)" />
+    <WriteLinesToFile File="$(IntermediateOutputPath)InviteKey.Generated.cs" Overwrite="true" Lines="namespace Qingzhou.Windows.Infrastructure.Transfers { internal static class BuildInviteKey { public const string DerivationPrefix = &quot;$(InviteKeyPrefix)&quot;%3B } }" />
+    <ItemGroup>
+      <Compile Include="$(IntermediateOutputPath)InviteKey.Generated.cs" />
+    </ItemGroup>
+  </Target>
 </Project>

@@ -144,11 +144,10 @@ class BrowserUploadTest {
     }
 
     @Test
-    fun uploadValidatesMediaTypeHeadersAndSizeLimits() = runBlocking {
+    fun uploadValidatesMediaTypeHeadersAndHasNoSizeLimit() = runBlocking {
         val receiveStore = MemoryReceiveStore()
         val store = MemoryReceiveStore()
-        val config = BackendConfig(maxBrowserUploadBytes = 1024L)
-        val rig = buildEngine("Phone-A", receiveStore, config = config, publicUploadStore = store)
+        val rig = buildEngine("Phone-A", receiveStore, publicUploadStore = store)
         rig.engine.startForeground()
         try {
             val port = rig.engine.status.value.httpPort!!
@@ -169,31 +168,28 @@ class BrowserUploadTest {
             val emptyName = upload(url, ByteArray(10), fileNameHeader = "   ")
             assertEquals(400, emptyName.statusCode())
 
-            // Declared Content-Length over the configured cap is rejected before a pending payload exists.
-            val declaredTooLarge = upload(url, ByteArray(1025), encodeName("big.bin"))
-            assertEquals(413, declaredTooLarge.statusCode())
-            assertEquals("FILE_TOO_LARGE", jsonField(declaredTooLarge.body().toString(Charsets.UTF_8), "code"))
-            assertEquals(0, store.createdCount)
+            // There is no upload size or quota limit: a stream larger than any previous cap is
+            // accepted for both declared-length and chunked uploads.
+            val bigger = ByteArray(4096) { (it % 97).toByte() }
+            val declared = upload(url, bigger, encodeName("big.bin"))
+            assertEquals(201, declared.statusCode())
+            val declaredId = jsonField(declared.body().toString(Charsets.UTF_8), "fileId")!!
+            assertArrayEquals(bigger, store.committedBytes("big.bin"))
+            assertTrue(rig.engine.publicUploads.value.any { it.fileId == declaredId })
 
-            // Chunked upload crossing the cap is cut off mid-stream and its pending payload removed.
-            val chunkedTooLarge = upload(url, ByteArray(1500), encodeName("chunked.bin"), chunked = true)
-            assertEquals(413, chunkedTooLarge.statusCode())
-            assertEquals("FILE_TOO_LARGE", jsonField(chunkedTooLarge.body().toString(Charsets.UTF_8), "code"))
-            assertEquals(1, store.createdCount)
-            assertEquals(0, store.committedCount())
-            assertEquals(0, store.activeCount())
-            assertTrue(rig.engine.publishedFiles.value.isEmpty())
-            assertTrue(rig.engine.publicUploads.value.isEmpty())
+            val chunked = upload(url, bigger, encodeName("chunked.bin"), chunked = true)
+            assertEquals(201, chunked.statusCode())
+            assertArrayEquals(bigger, store.committedBytes("chunked.bin"))
 
             // A storage failure while writing maps to DESTINATION_UNAVAILABLE and aborts the payload.
             store.failAfterBytes = 100
             val failing = upload(url, ByteArray(600), encodeName("fail.bin"))
             assertEquals(507, failing.statusCode())
             assertEquals("DESTINATION_UNAVAILABLE", jsonField(failing.body().toString(Charsets.UTF_8), "code"))
-            assertEquals(0, store.committedCount())
+            assertEquals(2, store.committedCount())
             assertEquals(0, store.activeCount())
             assertTrue(rig.engine.publishedFiles.value.isEmpty())
-            assertTrue(rig.engine.publicUploads.value.isEmpty())
+            assertEquals(2, rig.engine.publicUploads.value.size)
         } finally {
             shutdown(rig)
         }
@@ -278,6 +274,34 @@ class BrowserUploadTest {
             assertTrue(rig.engine.publicUploads.value.isEmpty())
         } finally {
             store.gateWrites?.complete(Unit)
+            shutdown(rig)
+        }
+    }
+
+    @Test
+    fun stoppingSharingClearsBrowserUploads() = runBlocking {
+        val receiveStore = MemoryReceiveStore()
+        val store = MemoryReceiveStore()
+        val rig = buildEngine("Phone-A", receiveStore, publicUploadStore = store)
+        rig.engine.startForeground()
+        try {
+            val port = rig.engine.status.value.httpPort!!
+            val url = "http://127.0.0.1:$port/api/v1/public/files"
+            val uploaded = upload(url, ByteArray(2048) { 9 }, encodeName("web-only.bin"))
+            assertEquals(201, uploaded.statusCode())
+            assertEquals(1, rig.engine.publicUploads.value.size)
+            assertEquals(1, store.committedCount())
+            val cleanupCallsAfterStart = store.cleanupCalls
+            val receiveCleanupAfterStart = receiveStore.cleanupCalls
+
+            rig.engine.stopToBackground()
+            assertTrue(rig.engine.publicUploads.value.isEmpty())
+            assertEquals(0, rig.engine.publicChannelFiles().size)
+            // The dedicated public-upload store is cleared when sharing stops; the user's receive
+            // store is never touched.
+            assertEquals(cleanupCallsAfterStart + 1, store.cleanupCalls)
+            assertEquals(receiveCleanupAfterStart, receiveStore.cleanupCalls)
+        } finally {
             shutdown(rig)
         }
     }

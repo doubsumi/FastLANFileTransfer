@@ -9,7 +9,9 @@ import com.fastlan.qingzhou.backend.model.TransferOutcome
 import com.fastlan.qingzhou.backend.model.TransferPhase
 import com.fastlan.qingzhou.backend.protocol.ErrorCode
 import com.fastlan.qingzhou.backend.protocol.IsoTime
+import com.fastlan.qingzhou.backend.protocol.Protocol
 import com.fastlan.qingzhou.backend.protocol.UserMessages
+import com.fastlan.qingzhou.backend.transfer.InviteCrypto
 import com.fastlan.qingzhou.backend.session.BackendConfig
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -247,6 +249,8 @@ class EngineOfferTest {
             expectError("{", 400, "INVALID_REQUEST", label = "malformed json")
             expectError("[]", 400, "INVALID_REQUEST", label = "json array")
             expectError(template.replace(Regex(",\"fileName\":\"[^\"]*\""), ""), 400, "INVALID_REQUEST", label = "missing fileName")
+            expectError(template.replace(Regex(",\"inviteToken\":\"[^\"]*\""), ""), 400, "INVALID_REQUEST", label = "missing inviteToken")
+            expectError(template.replace(Regex("\"inviteToken\":\"[^\"]*\""), "\"inviteToken\":\"short\""), 400, "INVALID_REQUEST", label = "malformed inviteToken")
             expectError(template.replace(Regex("\"offerId\":\"[^\"]*\","), ""), 400, "INVALID_REQUEST", label = "missing offerId")
             expectError(template.replace(Regex("\"sourceHttpPort\":\\d+"), "\"sourceHttpPort\":null"), 400, "INVALID_REQUEST", label = "null port")
             expectError(template.replace(Regex(",\"sourceHttpPort\":\\d+"), ""), 400, "INVALID_REQUEST", label = "missing port")
@@ -440,6 +444,61 @@ class EngineOfferTest {
             assertEquals(0, source.openCount.get())
             assertTrue(pair.engineA.status.value.state == ServiceState.OFFLINE)
             collector.cancel()
+        } finally {
+            pair.shutdown()
+        }
+    }
+
+    @Test
+    fun privateFilesRequireInvitationAndInvitationDownloadsAreEncrypted() = runBlocking {
+        val pair = startPair()
+        try {
+            val urlA = "http://127.0.0.1:${pair.portA}"
+            val data = ByteArray(300_000) { ((it * 17 + 5) and 0xFF).toByte() }
+            val source = BytesSource("secret.bin", data = data, chunkSize = 70_000)
+            val published = pair.engineA.publish(source) // private by default
+            assertEquals("{\"files\":[]}", httpGet("$urlA/api/v1/files").body().toString(Charsets.UTF_8))
+
+            // Without an invitation neither the non-public listing nor content exposes the file.
+            val noInvite = httpGet("$urlA/api/v1/files/${published.fileId}/content")
+            assertEquals(403, noInvite.statusCode())
+            assertEquals("INVITE_INVALID", responseCode(noInvite))
+            val bogus = rawHttp.send(
+                java.net.http.HttpRequest.newBuilder(java.net.URI.create("$urlA/api/v1/files/${published.fileId}/content"))
+                    .header(Protocol.HEADER_INVITE, "b".repeat(64))
+                    .GET().timeout(java.time.Duration.ofSeconds(10)).build(),
+                java.net.http.HttpResponse.BodyHandlers.ofByteArray()
+            )
+            assertEquals(403, bogus.statusCode())
+            assertEquals(0, source.openCount.get())
+
+            // The invited device receives the metadata + token in the offer.
+            val sent = pair.engineA.sendOffer(pair.engineB.localDevice.deviceId, published.fileId)
+            assertTrue("unexpected $sent", sent is OfferSendOutcome.Sent)
+            waitUntil(description = "offer arrives") { pair.engineB.incomingOffers.value.size == 1 }
+            val offer = pair.engineB.incomingOffers.value.single()
+            assertTrue(InviteCrypto.isValidToken(offer.inviteToken))
+
+            // The invited device can fetch the raw payload, but it is AES-CTR ciphertext of the
+            // same length; the token-derived key decrypts it back to the original bytes.
+            val rawResponse = rawHttp.send(
+                java.net.http.HttpRequest.newBuilder(java.net.URI.create("$urlA/api/v1/files/${published.fileId}/content"))
+                    .header(Protocol.HEADER_INVITE, offer.inviteToken)
+                    .GET().timeout(java.time.Duration.ofSeconds(10)).build(),
+                java.net.http.HttpResponse.BodyHandlers.ofByteArray()
+            )
+            assertEquals(200, rawResponse.statusCode())
+            val ciphertext = rawResponse.body()
+            assertEquals(data.size, ciphertext.size)
+            assertFalse(ciphertext.contentEquals(data))
+            val decipher = InviteCrypto.cipherFor(offer.inviteToken, published.fileId, javax.crypto.Cipher.DECRYPT_MODE)
+            val plain = decipher.doFinal(ciphertext)
+            assertArrayEquals(data, plain)
+
+            // Accepting the offer decrypts transparently and saves the original bytes.
+            val accepted = pair.engineB.acceptOffer(offer.offerId)
+            assertTrue("unexpected $accepted", accepted is TransferOutcome.Completed)
+            assertArrayEquals(data, pair.storeB.committedBytes("secret.bin"))
         } finally {
             pair.shutdown()
         }
