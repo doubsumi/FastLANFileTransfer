@@ -59,9 +59,10 @@ sealed interface PublishResult {
  *
  * Wiring summary for the UI layer:
  * - create via [getInstance] (per-process deviceId, no persistence);
- * - call [startForeground] after ACCESS_LOCAL_NETWORK is granted and the Activity is in foreground;
- * - call [stopToBackground] in `onStop` (this stops presence + HTTP, cancels transfer, deletes the
- *   pending MediaStore item and expires offers);
+ * - [QingzhouShareService] owns the online lifecycle: it starts [startForeground] after
+ *   ACCESS_LOCAL_NETWORK is granted and stops via [stopToBackground] only when sharing ends, so
+ *   the LAN HTTP server stays reachable while the app is in the background;
+ * - [restartForNetworkChange] rebinds presence + HTTP after a Wi-Fi / hotspot change;
  * - collect [nearbyDevices], [publishedFiles], [incomingOffers], [transfers], [status], [events];
  * - browse/download with [listRemoteFiles] / [downloadRemoteFile]; send offers with [sendOffer];
  *   answer offers with [acceptOffer] / [rejectOffer]; cancel with [cancelTransfer].
@@ -187,8 +188,9 @@ class QingzhouBackend(
     }
 
     /**
-     * Leaves the foreground: broadcasts and HTTP stop immediately, active transfers are cancelled
-     * with their pending MediaStore item removed, and pending offers expire.
+     * Stops sharing: broadcasts and HTTP stop immediately, active transfers are cancelled with
+     * their pending MediaStore item removed, and pending offers expire. Called by the share
+     * foreground service when the user stops sharing or the service is destroyed.
      */
     suspend fun stopToBackground() {
         try {
@@ -196,6 +198,12 @@ class QingzhouBackend(
         } finally {
             runCatching { if (discoveryMulticastLock?.isHeld == true) discoveryMulticastLock.release() }
         }
+    }
+
+    /** Rebinds HTTP/discovery after a network change (Wi-Fi switch, hotspot toggling). */
+    suspend fun restartForNetworkChange() {
+        stopToBackground()
+        startForeground()
     }
 
     /** Android 17+ requires ACCESS_LOCAL_NETWORK for UDP broadcast and TCP sockets. */

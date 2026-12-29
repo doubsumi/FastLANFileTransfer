@@ -7,7 +7,7 @@
 <p align="center"><strong>一叶轻舟浮珍祕 —— 局域网文件直传。</strong></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/版本-v0.1.5-EC5F8E?style=flat-square" alt="版本" />
+  <img src="https://img.shields.io/badge/版本-v0.1.6-EC5F8E?style=flat-square" alt="版本" />
   <img src="https://img.shields.io/badge/平台-Windows%20%7C%20Android-242424?style=flat-square" alt="平台" />
   <img src="https://img.shields.io/badge/网络-纯局域网-5B8C6E?style=flat-square" alt="纯局域网" />
   <img src="https://img.shields.io/badge/浏览器-免安装上传下载-7A6F8F?style=flat-square" alt="浏览器访问" />
@@ -32,22 +32,22 @@
 
 ## 下载安装
 
-所有发布产物均通过 [GitHub Releases](https://github.com/doubsumi/FastLANFileTransfer/releases) 提供下载，当前版本为 **v0.1.5**（[v0.1.5 Release](https://github.com/doubsumi/FastLANFileTransfer/releases/tag/v0.1.5)）。
+所有发布产物均通过 [GitHub Releases](https://github.com/doubsumi/FastLANFileTransfer/releases) 提供下载，当前版本为 **v0.1.6**（[v0.1.6 Release](https://github.com/doubsumi/FastLANFileTransfer/releases/tag/v0.1.6)）。
 
 ### Windows（Windows 10 / 11 x64）
 
-- **安装版**：`Qingzhou-v0.1.5-setup.exe`
+- **安装版**：`Qingzhou-v0.1.6-setup.exe`
   - 向导式安装，自动创建开始菜单项，可选桌面快捷方式与右键菜单。
   - 安装与卸载自带完整清理，卸载时自动移除右键菜单与安装文件。
-- **便携版**：`Qingzhou-v0.1.5.exe`
+- **便携版**：`Qingzhou-v0.1.6.exe`
   - 单文件绿色版，双击即用，无需安装。
   - 已内嵌 .NET 运行时，**无需单独安装 .NET**。
 
 ### Android（Android 10 及以上）
 
-- **安装包**：`Qingzhou-v0.1.5.apk`
+- **安装包**：`Qingzhou-v0.1.6.apk`
   - 传到手机后点击安装；首次安装需允许「安装未知应用」。
-  - 应用仅在前台运行时在线；切到后台会停止发现与传输。
+  - 退到后台或锁屏后仍保持在线：Android 通过前台服务维持局域网共享，通知栏显示浏览器访问地址并可点「停止共享」。
 
 ## 使用方法
 
@@ -73,7 +73,7 @@
 
 - 在 Windows 点击「复制链接」，或在 Android 公共频道复制链接，将地址发给同一局域网内的朋友。
 - 对方用手机或电脑浏览器打开 `http://<局域网 IP>:<端口>/web/`，即可浏览、**下载公开文件**（页面会汇总这台设备与附近在线设备的公共频道文件），也可以点击「上传文件」把文件传回这台设备的公共频道。
-- 该页面只在发布设备在线时有效，离线或切到后台后自动失效。
+- 该页面在发布设备在线时有效；Android 退到后台或锁屏后仍会保持共享，停止共享或设备离线后失效。
 
 ## 界面与主题
 
@@ -93,7 +93,7 @@
 确认两台设备连接的是同一个局域网（同一路由器/同一网段），并且 Windows 防火墙允许轻舟通信；部分路由器的「AP 隔离」会阻断设备间互通。若存在虚拟机/虚拟网卡，请确认设备处于同一个实际网段。
 
 **Q：浏览器打不开公共频道页面？**
-链接中的 IP 是发布设备的局域网地址，仅在同一个局域网内可访问；发布设备离线或被切到后台后页面会失效。请检查手机与电脑是否在同一 Wi-Fi。
+链接中的 IP 是发布设备的局域网地址，仅在同一个局域网内可访问；发布设备离线或被手动停止共享后页面会失效。请检查手机与电脑是否在同一 Wi-Fi。
 
 **Q：Windows 提示“未知发布者”？**
 应用暂未购买代码签名证书。请在 SmartScreen 提示中点击「更多信息 → 仍要运行」，或解压便携版直接运行。
@@ -120,4 +120,4 @@ Windows 安装版卸载时会自动结束正在运行的轻舟，并移除程序
 
 - 作者：南黎之风
 - 主页：[https://notos.space](https://notos.space)
-- 版本：v0.1.5（更新内容见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）
+- 版本：v0.1.6（更新内容见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）

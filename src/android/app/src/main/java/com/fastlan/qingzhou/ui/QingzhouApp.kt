@@ -136,6 +136,7 @@ import com.fastlan.qingzhou.ui.theme.LocalGlowStrength
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -221,6 +222,18 @@ fun QingzhouApp(
     var subPage by remember { mutableStateOf<SubPage?>(null) }
     var drawerOpen by remember { mutableStateOf(false) }
     var offerTarget by remember { mutableStateOf<NearbyDevice?>(null) }
+    var offlineBanner by remember { mutableStateOf(false) }
+
+    // Only show the "sharing stopped" banner when the engine stays offline after startup, so a
+    // cold start (before the foreground service flips the state to STARTING/ONLINE) does not flash.
+    LaunchedEffect(status.state, localNetworkAllowed) {
+        if (localNetworkAllowed && status.state == ServiceState.OFFLINE) {
+            delay(900)
+            offlineBanner = status.state == ServiceState.OFFLINE
+        } else {
+            offlineBanner = false
+        }
+    }
 
     var selectedPublished by remember { mutableStateOf(setOf<String>()) }
     var selectedPublic by remember { mutableStateOf(setOf<String>()) }
@@ -347,6 +360,8 @@ fun QingzhouApp(
                         PermissionBanner(onRequestPermission)
                     } else if (status.state == ServiceState.UNAVAILABLE) {
                         StatusBanner(status.message, viewModel::retryStart)
+                    } else if (offlineBanner) {
+                        StatusBanner("局域网共享已停止，附近设备无法访问公共频道", viewModel::retryStart)
                     }
                     when (tab) {
                         MainTab.CONVERSATIONS -> ConversationsPage(
@@ -1562,6 +1577,15 @@ private fun SettingsDrawer(
                     )
                 }
                 item {
+                    Text("局域网共享", style = MaterialTheme.typography.titleLarge)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "退到后台或锁屏后，轻舟会保持公共频道在线，同一局域网的设备可通过浏览器访问；访问地址与「停止共享」在通知栏中。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                item {
                     Spacer(Modifier.height(8.dp))
                     Card(
                         shape = CardShape,
@@ -1570,7 +1594,7 @@ private fun SettingsDrawer(
                         Column(Modifier.fillMaxWidth().padding(16.dp)) {
                             Text("关于", style = MaterialTheme.typography.titleLarge)
                             Spacer(Modifier.height(12.dp))
-                            AboutRow("版本号", "V0.1.5")
+                            AboutRow("版本号", "V0.1.6")
                             AboutRow("作者", "南黎之风")
                             AboutRow("网址", "https://notos.space") {
                                 runCatching {

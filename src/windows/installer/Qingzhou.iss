@@ -12,7 +12,7 @@
 
 #define AppName "轻舟"
 #define AppNameEn "Qingzhou"
-#define AppVersion "0.1.5"
+#define AppVersion "0.1.6"
 #define AppPublisher "南黎之风"
 #define AppURL "https://notos.space"
 #define AppExe "Qingzhou.exe"
@@ -28,7 +28,7 @@ AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
 AppUpdatesURL={#AppURL}
-VersionInfoVersion=0.1.5.0
+VersionInfoVersion=0.1.6.0
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} 局域网文件传输
 DefaultDirName={autopf}\{#AppNameEn}
@@ -37,7 +37,7 @@ UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName} V{#AppVersion}
 SetupIconFile=..\Qingzhou.Windows\Assets\qingzhou.ico
 OutputDir={#OutputDirPath}
-OutputBaseFilename=Qingzhou-v0.1.5-setup
+OutputBaseFilename=Qingzhou-v0.1.6-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -55,7 +55,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Messages]
 english.SetupWindowTitle=轻舟 安装向导
 english.WelcomeLabel1=欢迎使用 轻舟 安装向导
-english.WelcomeLabel2=本向导将在你的电脑上安装 轻舟 V0.1.5，用于局域网内快速发现设备与传输文件。
+english.WelcomeLabel2=本向导将在你的电脑上安装 轻舟 V0.1.6，用于局域网内快速发现设备与传输文件。
 english.ClickNext=点击“下一步”继续，或点击“取消”退出安装向导。
 english.ButtonNext=下一步(&N) >
 english.ButtonBack=< 上一步(&B)

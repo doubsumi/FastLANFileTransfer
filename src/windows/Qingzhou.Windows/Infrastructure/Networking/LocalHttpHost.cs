@@ -70,7 +70,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
             deviceId,
             deviceName,
             platform = "windows",
-            appVersion = "0.1.5"
+            appVersion = "0.1.6"
         }));
 
         app.MapGet("/api/v1/files", () => FileListResult(

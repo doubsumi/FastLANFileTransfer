@@ -392,7 +392,7 @@
                             HorizontalAlignment="Left" VerticalAlignment="Center" Click="SettingsButton_Click" ToolTip="设置">
                         <TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="16" />
                     </Button>
-                    <TextBlock Text="V0.1.5" FontSize="10.5" Foreground="{DynamicResource TextTertiaryBrush}"
+                    <TextBlock Text="V0.1.6" FontSize="10.5" Foreground="{DynamicResource TextTertiaryBrush}"
                                HorizontalAlignment="Right" VerticalAlignment="Center" />
                 </Grid>
 
@@ -470,7 +470,7 @@
                                                 <TextBlock Text="关于" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,12" />
                                                 <Grid Margin="0,0,0,10">
                                                     <TextBlock Text="版本号" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                                    <TextBlock Text="V0.1.5" FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Right" />
+                                                    <TextBlock Text="V0.1.6" FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Right" />
                                                 </Grid>
                                                 <Grid Margin="0,0,0,10">
                                                     <TextBlock Text="作者" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" />

@@ -247,6 +247,11 @@ class QingzhouEngine(
 
     private enum class IncomingOfferState { WAITING_FOR_USER, ACCEPTED, REJECTED, EXPIRED }
 
+    private companion object {
+        /** IPv4 wildcard listen address for the LAN HTTP server. */
+        const val WILDCARD_BIND_HOST = "0.0.0.0"
+    }
+
     init {
         scope.launch {
             while (isActive) {
@@ -405,7 +410,9 @@ class QingzhouEngine(
                 val candidate = LocalHttpServer(
                     backend = this,
                     accessPolicy = policy,
-                    bindHost = bindInterface.hostAddress,
+                    // Wildcard listen covers every active private LAN interface at once (Wi-Fi,
+                    // hotspot, USB tethering). Source addresses are still checked by [policy].
+                    bindHost = WILDCARD_BIND_HOST,
                     port = candidatePort,
                     diagnostics = diagnostics
                 )

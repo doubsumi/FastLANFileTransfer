@@ -8,7 +8,7 @@ object Protocol {
     const val VERSION = 1
     const val DISCOVERY_PORT = 45870
     const val API_PREFIX = "/api/v1"
-    const val APP_VERSION = "0.1.5"
+    const val APP_VERSION = "0.1.6"
 
     const val PRESENCE_INTERVAL_MILLIS = 3_000L
     const val DEVICE_TIMEOUT_MILLIS = 10_000L

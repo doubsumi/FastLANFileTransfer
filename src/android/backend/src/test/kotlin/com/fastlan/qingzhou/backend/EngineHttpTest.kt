@@ -107,7 +107,7 @@ class EngineHttpTest {
             assertEquals(pair.engineA.localDevice.deviceId, jsonField(deviceText, "deviceId"))
             assertEquals("PC-A", jsonField(deviceText, "deviceName"))
             assertEquals("android", jsonField(deviceText, "platform"))
-            assertEquals("0.1.5", jsonField(deviceText, "appVersion"))
+            assertEquals("0.1.6", jsonField(deviceText, "appVersion"))
             assertFalse(deviceText.contains("httpPort"))
             assertFalse(deviceText.contains("content://"))
 

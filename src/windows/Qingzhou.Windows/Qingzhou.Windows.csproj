@@ -10,7 +10,7 @@
     <RootNamespace>Qingzhou.Windows</RootNamespace>
     <AssemblyTitle>轻舟</AssemblyTitle>
     <Product>轻舟 · 局域网互传</Product>
-    <Version>0.1.5</Version>
+    <Version>0.1.6</Version>
     <ApplicationIcon>Assets\qingzhou.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>

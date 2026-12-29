@@ -20,13 +20,12 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
 import com.fastlan.qingzhou.backend.model.FileVisibility
+import com.fastlan.qingzhou.platform.QingzhouShareService
 import com.fastlan.qingzhou.ui.MainViewModel
 import com.fastlan.qingzhou.ui.QingzhouApp
 import com.fastlan.qingzhou.ui.settings.AppearanceMode
 import com.fastlan.qingzhou.ui.theme.QingzhouTheme
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
@@ -34,15 +33,20 @@ class MainActivity : ComponentActivity() {
     private var localNetworkAllowed by mutableStateOf(true)
     private var isForeground = false
     private var pendingVisibility = FileVisibility.PRIVATE
+    private var notificationPermissionAsked = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         localNetworkAllowed = granted || !requiresLocalNetworkPermission()
         if (localNetworkAllowed && isForeground) {
-            lifecycleScope.launch { viewModel.startForeground() }
+            startSharing()
         }
     }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Optional: sharing keeps running even if the notification is hidden. */ }
 
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -103,15 +107,30 @@ class MainActivity : ComponentActivity() {
         isForeground = true
         localNetworkAllowed = checkLocalNetworkPermission()
         if (localNetworkAllowed) {
-            lifecycleScope.launch { viewModel.startForeground() }
+            // The foreground service owns the LAN server lifecycle so the public channel stays
+            // reachable from browsers while the app is backgrounded or the screen is locked.
+            startSharing()
         }
     }
 
     override fun onStop() {
         isForeground = false
-        // Leaving the app immediately drops presence and stops accepting new requests.
-        lifecycleScope.launch { viewModel.stopToBackground() }
         super.onStop()
+    }
+
+    private fun startSharing() {
+        QingzhouShareService.start(this)
+        requestNotificationPermissionIfNeeded()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (notificationPermissionAsked) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        notificationPermissionAsked = true
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     private fun requiresLocalNetworkPermission(): Boolean = Build.VERSION.SDK_INT >= 37

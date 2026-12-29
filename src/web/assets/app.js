@@ -302,7 +302,7 @@
       showError(
         offline ? "无法连接到这台设备" : "公共频道暂时不可用",
         offline
-          ? "请确认设备仍在前台保持在线，并且你与它连接在同一个 Wi-Fi 或局域网。"
+          ? "请确认设备上的轻舟仍在运行，并且你与它连接在同一个 Wi-Fi 或局域网。"
           : (error && error.message ? error.message : "请稍后重试。")
       );
       finishLoading();

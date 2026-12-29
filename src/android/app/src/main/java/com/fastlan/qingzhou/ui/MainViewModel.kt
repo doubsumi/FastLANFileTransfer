@@ -29,6 +29,7 @@ import com.fastlan.qingzhou.model.PublishedFile
 import com.fastlan.qingzhou.platform.CompletedDownload
 import com.fastlan.qingzhou.platform.QingzhouBackend
 import com.fastlan.qingzhou.platform.PublishResult
+import com.fastlan.qingzhou.platform.QingzhouShareService
 import com.fastlan.qingzhou.ui.settings.SettingsStore
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -263,12 +264,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    suspend fun startForeground() = backend.startForeground()
-
-    suspend fun stopToBackground() = backend.stopToBackground()
-
+    /** Retries starting the LAN share through the foreground service (also restarts it if stopped). */
     fun retryStart() {
-        viewModelScope.launch { backend.startForeground() }
+        QingzhouShareService.start(getApplication())
     }
 
     /** Registers one or more SAF documents; each is published independently. */

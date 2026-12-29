@@ -57,10 +57,10 @@ import java.net.URLEncoder
 /**
  * Ktor Server CIO implementation of the `/api/v1` endpoints plus the shared browser page.
  *
- * Binds to one concrete private LAN IPv4 address on an OS-assigned port. Every request is checked
- * against [accessPolicy] before anything else; API errors use the protocol error envelope and never
- * include paths, stack traces or internal details. File contents are written straight from the
- * source stream into the response body through one reusable buffer.
+ * Listens on the IPv4 wildcard address (all LAN interfaces) on a sticky port, with source
+ * addresses checked against [accessPolicy] before anything else. API errors use the protocol
+ * error envelope and never include paths, stack traces or internal details. File contents are
+ * written straight from the source stream into the response body through one reusable buffer.
  */
 internal class LocalHttpServer(
     private val backend: QingzhouEngine,
