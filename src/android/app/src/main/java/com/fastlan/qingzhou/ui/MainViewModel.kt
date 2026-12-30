@@ -349,13 +349,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             for (item in items) {
                 if (item.isBrowserRelay) {
-                    when (val outcome = backend.downloadLocalRelayFile(item.file.fileId)) {
-                        is TransferOutcome.Completed -> {
-                            backend.refreshDownloadHistory()
-                            emitMessage("已下载「${outcome.savedFileName}」到 下载/轻舟")
-                        }
-                        is TransferOutcome.Failed -> emitMessage(outcome.userMessage)
-                        is TransferOutcome.Cancelled -> {}
+                    val outcome = backend.downloadLocalRelayFile(item.file.fileId)
+                    if (outcome is TransferOutcome.Failed && outcome.transferId == null) {
+                        emitMessage(outcome.userMessage)
                     }
                     continue
                 }

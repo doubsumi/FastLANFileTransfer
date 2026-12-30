@@ -1,23 +1,23 @@
 # 轻舟 v0.1.7 发布说明
 
 - 发布版本：**v0.1.7**（正式版）
-- 发布日期：2026-12-30
+- 发布日期：2026-12-31
 - 适用平台：Windows 10 / 11（x64）、Android 10 及以上
 
 ## 发布文件
 
 | 文件 | 平台 | 说明 | 大小 |
 | --- | --- | --- | ---: |
-| `Qingzhou-v0.1.7.exe` | Windows | 便携版，单文件自包含（无需安装 .NET） | 168,112,612 字节 |
-| `Qingzhou-v0.1.7-setup.exe` | Windows | Inno Setup 安装版（开始菜单 / 桌面快捷方式 / 右键发送 / 卸载清理） | 52,774,624 字节 |
-| `Qingzhou-v0.1.7.apk` | Android | Release APK（Android 10+，调试签名） | 47,984,253 字节 |
+| `Qingzhou-v0.1.7.exe` | Windows | 便携版，单文件自包含（无需安装 .NET） | 168,124,900 字节 |
+| `Qingzhou-v0.1.7-setup.exe` | Windows | Inno Setup 安装版（开始菜单 / 桌面快捷方式 / 右键发送 / 卸载清理） | 52,768,773 字节 |
+| `Qingzhou-v0.1.7.apk` | Android | Release APK（Android 10+，调试签名） | 48,000,637 字节 |
 
 ### 校验和（SHA-256）
 
 ```text
-8120daf96bb2f6db1bdeecf286af0e47d19eae971d2b0c69655675263a8f4276  Qingzhou-v0.1.7.exe
-8ff9aab36e035a94501e10f34f9e3e0c1a0ff0fb89e0427f85c30e98a9a08628  Qingzhou-v0.1.7-setup.exe
-fee4df19d1030cfdf5b3244fc2c410fbe0cd4d89b229652c291d5adbadf013c1  Qingzhou-v0.1.7.apk
+3894e3c5e12a85dcdb31916e54f9414213b2007cc90a2eb5b809c4a49492871c  Qingzhou-v0.1.7.exe
+73d2e633c771552e88c6667d7e586e2630bfd29a3bdf9807df63801868a02928  Qingzhou-v0.1.7-setup.exe
+26b102cabac9d43ec1234f51da4b17c86c82b39ff0f343cda9fc999e90d91e77  Qingzhou-v0.1.7.apk
 ```
 
 ## 本版更新（v0.1.7）
@@ -25,9 +25,16 @@ fee4df19d1030cfdf5b3244fc2c410fbe0cd4d89b229652c291d5adbadf013c1  Qingzhou-v0.1.
 ### 浏览器在线源共享（主机零落盘）
 
 - **浏览器共享的文件不再保存到主机**：Android 与 Windows 端均移除 `public-uploads` 上传落盘逻辑。浏览器在页面中选择文件后只注册文件元数据，并由页面保持一条 WebSocket 连接作为在线文件源；原文件始终留在上传者设备，不复制、不修改。
-- **Host 仅内存中继**：下载时由主机向浏览器按需发送 `read` 请求，浏览器用 `File.slice()` 读取 64 KiB 分块回传，主机以固定窗口（默认 4 块）边收边转发 HTTP 响应；不创建源文件副本、临时文件或缓存文件。支持任意大小文件，**不限制文件大小、数量与传输速度**。
+- **Host 仅内存中继**：下载时由主机向浏览器按需发送 `read` 请求，浏览器用 `File.slice()` 并发读取 512 KiB 分块（按 offset 顺序回传），主机以固定窗口（默认 4 块）边收边转发 HTTP 响应；不创建源文件副本、临时文件或缓存文件。支持任意大小文件，**不限制文件大小、数量与传输速度**。
 - **所有客户端透明兼容**：浏览器、Android App、Windows App 与主机自身 App 全部继续从 `/api/v1/public/files/{fileId}/content` 下载，原有下载接口与格式不变；旧版 Android / Windows 客户端也可正常下载新 Host 上的在线源文件。
 - **可靠清理**：上传者关闭标签页、刷新、断开网络或心跳超时后，主机立即从公共频道移除条目并中止进行中的下载；下载端按既有失败路径清理 `.part` / MediaStore pending 项。
+
+### 传输数据面优化
+
+- **浏览器在线源并发流水线**：`browser-source.js` 对每个流最多同时发起 `window` 个 `File.slice().arrayBuffer()` 并发读取，结果按 offset 顺序发送；增加帧缓冲池复用，避免每个分块重复分配/GC。中继分块提升为 **512 KiB**、窗口 **4**（在途 2 MiB），WebSocket 帧上限提升至 1 MiB。
+- **宿主中继减少复制**：Windows 使用 `ArrayPool<byte>` 复用接收缓冲，`DataEvent` 直接持有整帧并由读取流按偏移消费后归还，去掉 `MemoryStream → BlockCopy → payload` 的多重复制；Android `RelayEvent.Data` 携带整帧与 `payloadOffset`，不再为每块额外分配并复制 payload。
+- **App 传输数据面**：默认传输缓冲提升至 **1 MiB**；Android 收发两端先凑满整批再写盘/写 socket，下载循环固定在 `Dispatchers.IO`，接收写入去掉逐块协程上下文切换，私有文件加密移除 `CipherInputStream` 小内部缓冲改为批量 `cipher.update`；Windows 新增局域网专用 `HttpClient`（不走系统代理、`TCP_NODELAY`、4 MiB socket buffer），下载聚合 1 MiB 批量写盘，本地明文响应优先走 `SendFileAsync`（Windows TransmitFile），**AES-CTR 改为 64 KiB 批量 ECB + 向量 XOR**（已与 OpenSSL 标准 AES-256-CTR 输出逐字节比对一致）。
+- **下载进度补全**：为本地「浏览器在线源」下载补齐进度条、百分比、实时速度与取消能力（Windows `DownloadLocalRelayFileAsync` 与 Android `downloadRelayFileToReceive`），此前该路径仅有完成/失败提示。
 
 ### 页面提醒与交互
 

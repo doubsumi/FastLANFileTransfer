@@ -5,7 +5,6 @@ import java.io.InputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
-import javax.crypto.CipherInputStream
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -55,12 +54,40 @@ object InviteCrypto {
     /** Wraps [inner] so reads yield AES-CTR ciphertext of identical length. */
     fun encryptingStream(inner: ContentStream, token: String, fileId: String): ContentStream {
         val cipher = cipherFor(token, fileId, Cipher.ENCRYPT_MODE)
-        val encrypted = CipherInputStream(inner.input, cipher)
+        val source = inner.input
+        // Avoid CipherInputStream: it reads its source through a small internal buffer, which
+        // caps throughput for large files. Read directly into the caller's batch buffer and
+        // transform with AES-CTR in one pass instead.
+        val encrypted = object : InputStream() {
+            private var scratch: ByteArray? = null
+
+            override fun read(): Int {
+                val one = ByteArray(1)
+                val n = read(one, 0, 1)
+                return if (n <= 0) -1 else one[0].toInt() and 0xFF
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len == 0) return 0
+                val buffer = scratch?.takeIf { it.size >= len } ?: ByteArray(len).also { scratch = it }
+                val read = source.read(buffer, 0, len)
+                if (read < 0) return -1
+                if (read == 0) return 0
+                val produced = cipher.update(buffer, 0, read, b, off)
+                if (produced != read) {
+                    throw java.io.IOException("AES-CTR produced $produced of $read bytes")
+                }
+                return produced
+            }
+
+            override fun close() {
+                runCatching { source.close() }
+            }
+        }
         return object : ContentStream {
             override val input: InputStream = encrypted
             override val lengthBytes: Long? = inner.lengthBytes
             override fun close() {
-                // CipherInputStream.close() closes the underlying stream as well.
                 runCatching { encrypted.close() }
             }
         }

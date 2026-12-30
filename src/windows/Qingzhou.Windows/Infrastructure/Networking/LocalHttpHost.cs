@@ -6,6 +6,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Hosting;
 using Qingzhou.Windows.Application;
 using Qingzhou.Windows.Domain.Contracts;
@@ -20,7 +21,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
     private readonly string deviceName;
     private readonly IFileStore fileStore;
     private readonly BrowserRelayHub relayHub = new();
-    private static readonly HttpClient WebPeerClient = new() { Timeout = TimeSpan.FromSeconds(2.5) };
+    private static readonly HttpClient WebPeerClient = LanHttpClientFactory.Create(TimeSpan.FromSeconds(2.5), maxConnections: 8);
     private readonly PeerRateLimiter rateLimiter = new();
     private WebApplication? app;
     public int Port { get; }
@@ -330,7 +331,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
             context.Response.Headers.ContentDisposition = BuildContentDisposition(relay.FileName);
             try
             {
-                await relay.CopyToAsync(context.Response.Body, 256 * 1024, context.RequestAborted);
+                await relay.CopyToAsync(context.Response.Body, 1024 * 1024, context.RequestAborted);
             }
             catch (OperationCanceledException)
             {
@@ -411,7 +412,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
         try
         {
             stream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -429,13 +430,23 @@ public sealed class LocalHttpHost : IAsyncDisposable
         if (encryptionToken is not null)
         {
             await using var encrypted = InviteCrypto.CreateEncryptingStream(stream, encryptionToken, fileId);
-            await encrypted.CopyToAsync(context.Response.Body, 256 * 1024, context.RequestAborted);
+            await encrypted.CopyToAsync(context.Response.Body, 1024 * 1024, context.RequestAborted);
         }
         else
         {
+            // Plaintext local files can use the platform send-file path (TransmitFile on Windows),
+            // avoiding managed read/write copies on the hot path.
+            var bodyFeature = context.Features.Get<IHttpResponseBodyFeature>();
+            if (bodyFeature is not null)
+            {
+                var length = stream.Length;
+                await stream.DisposeAsync();
+                await bodyFeature.SendFileAsync(sourcePath, 0, length, context.RequestAborted);
+                return Results.Empty;
+            }
             await using (stream)
             {
-                await stream.CopyToAsync(context.Response.Body, 256 * 1024, context.RequestAborted);
+                await stream.CopyToAsync(context.Response.Body, 1024 * 1024, context.RequestAborted);
             }
         }
         return Results.Empty;

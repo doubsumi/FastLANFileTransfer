@@ -199,16 +199,16 @@ class AndroidMediaStoreReceiveStore(
         private var committedName: String? = null
 
         override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
-            withContext(Dispatchers.IO) {
-                synchronized(lock) {
-                    if (finished || closed) throw DestinationUnavailableException("pending download is closed")
-                    try {
-                        stream.write(buffer, offset, length)
-                        writtenBytes += length
-                    } catch (e: Exception) {
-                        closeStreamLocked()
-                        throw DestinationUnavailableException("writing pending download failed", e)
-                    }
+            // The download loop already runs on Dispatchers.IO and batches full buffers; avoid a
+            // per-chunk coroutine context switch and lock/unlock round-trip on the hot path.
+            synchronized(lock) {
+                if (finished || closed) throw DestinationUnavailableException("pending download is closed")
+                try {
+                    stream.write(buffer, offset, length)
+                    writtenBytes += length
+                } catch (e: Exception) {
+                    closeStreamLocked()
+                    throw DestinationUnavailableException("writing pending download failed", e)
                 }
             }
         }

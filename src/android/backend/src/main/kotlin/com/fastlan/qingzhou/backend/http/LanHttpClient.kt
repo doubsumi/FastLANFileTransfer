@@ -208,16 +208,18 @@ class LanHttpClient(
                 }
                 val plain = if (decipher != null) ByteArray(bufferBytes) else null
                 var total = 0L
-                while (true) {
-                    val read = channel.readAvailable(buffer, 0, buffer.size)
-                    if (read == -1) break
-                    if (read == 0) continue
+                var filled = 0
+
+                // Coalesce socket reads into full-size batches before touching the sink (MediaStore
+                // write / decrypt); avoids thousands of tiny writes and context switches per second.
+                suspend fun flushBuffer() {
+                    if (filled == 0) return
                     try {
                         if (decipher == null || plain == null) {
-                            sink.write(buffer, 0, read)
-                            total += read
+                            sink.write(buffer, 0, filled)
+                            total += filled
                         } else {
-                            val produced = decipher.update(buffer, 0, read, plain, 0)
+                            val produced = decipher.update(buffer, 0, filled, plain, 0)
                             if (produced > 0) {
                                 sink.write(plain, 0, produced)
                                 total += produced
@@ -229,13 +231,34 @@ class LanHttpClient(
                         throw e
                     } catch (e: Exception) {
                         throw ApiException(ErrorCode.DESTINATION_UNAVAILABLE, UserMessages.DESTINATION_UNAVAILABLE, cause = e)
+                    } finally {
+                        filled = 0
                     }
+                }
+
+                while (true) {
+                    val read = channel.readAvailable(buffer, filled, buffer.size - filled)
+                    if (read == -1) {
+                        flushBuffer()
+                        break
+                    }
+                    if (read == 0) continue
+                    filled += read
+                    if (filled == buffer.size) flushBuffer()
                 }
                 if (decipher != null) {
                     val tail = decipher.doFinal()
                     if (tail.isNotEmpty()) {
-                        sink.write(tail, 0, tail.size)
-                        total += tail.size
+                        try {
+                            sink.write(tail, 0, tail.size)
+                            total += tail.size
+                        } catch (e: DestinationUnavailableException) {
+                            throw e
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            throw ApiException(ErrorCode.DESTINATION_UNAVAILABLE, UserMessages.DESTINATION_UNAVAILABLE, cause = e)
+                        }
                     }
                 }
                 if (contentLength != null && total != contentLength) {

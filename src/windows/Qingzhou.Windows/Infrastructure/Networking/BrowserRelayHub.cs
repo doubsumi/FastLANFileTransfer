@@ -1,3 +1,4 @@
+﻿using System.Buffers;
 using System.Buffers.Binary;
 using System.IO;
 using System.Net.WebSockets;
@@ -69,16 +70,13 @@ public sealed class BrowserRelayHub
         public readonly Channel<RelayEvent> Events = Channel.CreateUnbounded<RelayEvent>();
         public long NextRequestOffset;
         public long ExpectedDeliveryOffset;
-        public long PendingRequestOffset;
-        public int PendingRequestLength;
-        public bool PendingRequest;
         public long DeliveredBytes;
         public string? FailedCode;
         public bool Closed;
     }
 
     internal abstract record RelayEvent;
-    internal sealed record DataEvent(long Offset, byte[] Bytes) : RelayEvent;
+    internal sealed record DataEvent(long Offset, byte[] Buffer, int PayloadOffset, int PayloadLength) : RelayEvent;
     internal sealed record ErrorEvent(string Code, string? Message) : RelayEvent;
 
     private sealed class CloseSessionException : Exception
@@ -158,18 +156,19 @@ public sealed class BrowserRelayHub
         };
         var sessionKey = Guid.NewGuid();
         lock (gate) sessions[sessionKey] = session;
+        var receiveBuffer = ArrayPool<byte>.Shared.Rent(ChunkBytes + 256);
+        using var textBuffer = new MemoryStream();
         try
         {
-            var buffer = new byte[ChunkBytes + 256];
-            using var textBuffer = new MemoryStream();
             var close = false;
             while (!close && socket.State == WebSocketState.Open && !context.RequestAborted.IsCancellationRequested)
             {
-                var result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), context.RequestAborted);
+                var result = await socket.ReceiveAsync(
+                    new ArraySegment<byte>(receiveBuffer, 0, ChunkBytes + 256), context.RequestAborted);
                 if (result.MessageType == WebSocketMessageType.Close) break;
                 if (result.MessageType == WebSocketMessageType.Text)
                 {
-                    textBuffer.Write(buffer, 0, result.Count);
+                    textBuffer.Write(receiveBuffer, 0, result.Count);
                     if (textBuffer.Length > MaxControlChars * 2L)
                     {
                         throw new CloseSessionException((WebSocketCloseStatus)4000, "control message too large");
@@ -192,16 +191,33 @@ public sealed class BrowserRelayHub
                 }
                 else if (result.MessageType == WebSocketMessageType.Binary)
                 {
-                    textBuffer.Write(buffer, 0, result.Count);
-                    if (textBuffer.Length > ChunkBytes + 64)
+                    var frameLength = textBuffer.Length + result.Count;
+                    if (frameLength > ChunkBytes + 64)
                     {
                         throw new CloseSessionException((WebSocketCloseStatus)4000, "binary frame too large");
                     }
-                    if (!result.EndOfMessage) continue;
-                    var frameBytes = new byte[textBuffer.Length];
-                    Buffer.BlockCopy(textBuffer.GetBuffer(), 0, frameBytes, 0, frameBytes.Length);
-                    textBuffer.SetLength(0);
-                    HandleBinary(session, frameBytes);
+                    if (textBuffer.Length == 0 && result.EndOfMessage)
+                    {
+                        // Fast path: hand the rented receive buffer directly to the relay stream
+                        // (no MemoryStream copy, no payload copy). Rent a fresh buffer afterwards.
+                        if (HandleBinary(session, receiveBuffer, result.Count))
+                        {
+                            receiveBuffer = ArrayPool<byte>.Shared.Rent(ChunkBytes + 256);
+                        }
+                    }
+                    else
+                    {
+                        textBuffer.Write(receiveBuffer, 0, result.Count);
+                        if (!result.EndOfMessage) continue;
+                        var total = (int)textBuffer.Length;
+                        var frame = ArrayPool<byte>.Shared.Rent(total);
+                        Buffer.BlockCopy(textBuffer.GetBuffer(), 0, frame, 0, total);
+                        textBuffer.SetLength(0);
+                        if (!HandleBinary(session, frame, total))
+                        {
+                            ArrayPool<byte>.Shared.Return(frame);
+                        }
+                    }
                 }
                 else
                 {
@@ -228,6 +244,7 @@ public sealed class BrowserRelayHub
         }
         finally
         {
+            ArrayPool<byte>.Shared.Return(receiveBuffer);
             RemoveSession(session, RelayProtocol.SourceOffline);
             lock (gate) sessions.Remove(sessionKey);
             try
@@ -446,26 +463,28 @@ public sealed class BrowserRelayHub
         if (changed) RaiseChanged();
     }
 
-    private void HandleBinary(RelaySession session, byte[] bytes)
+    /// <summary>Parses one full binary frame; returns true when buffer ownership moved to a DataEvent.</summary>
+    private bool HandleBinary(RelaySession session, byte[] bytes, int length)
     {
-        if (bytes.Length < 16) return;
-        var streamId = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(0, 4));
-        var flags = bytes[4];
-        var offset = BinaryPrimitives.ReadInt64BigEndian(bytes.AsSpan(8, 8));
-        var payloadLength = bytes.Length - 16;
+        if (length < 16) return false;
+        var frame = bytes.AsSpan(0, length);
+        var streamId = BinaryPrimitives.ReadUInt32BigEndian(frame.Slice(0, 4));
+        var flags = frame[4];
+        var offset = BinaryPrimitives.ReadInt64BigEndian(frame.Slice(8, 8));
+        var payloadLength = length - 16;
         if (flags != 0 || payloadLength <= 0 || payloadLength > ChunkBytes)
         {
             AbortStreamById(session, streamId, RelayProtocol.ProtocolError);
-            return;
+            return false;
         }
-        var payload = new byte[payloadLength];
-        Buffer.BlockCopy(bytes, 16, payload, 0, payloadLength);
         lock (gate)
         {
-            if (!session.Streams.TryGetValue(streamId, out var stream)) return;
-            if (stream.Closed || stream.FailedCode is not null) return;
-            var withinRequested = offset >= 0 && stream.PendingRequest &&
-                offset == stream.PendingRequestOffset && payloadLength == stream.PendingRequestLength;
+            if (!session.Streams.TryGetValue(streamId, out var stream)) return false;
+            if (stream.Closed || stream.FailedCode is not null) return false;
+            // Multiple pipelined reads may be in flight (Window > 1), so validate the response is
+            // within the requested prefix and arrives in order rather than matching a single slot.
+            var withinRequested = offset >= 0 && payloadLength <= ChunkBytes &&
+                offset <= stream.NextRequestOffset - payloadLength;
             var matchesExpected = offset == stream.ExpectedDeliveryOffset;
             var withinFile = offset <= stream.Entry.Size - payloadLength;
             if (!withinRequested || !matchesExpected || !withinFile)
@@ -473,11 +492,11 @@ public sealed class BrowserRelayHub
                 stream.FailedCode = RelayProtocol.FileChanged;
                 stream.Events.Writer.TryWrite(new ErrorEvent(RelayProtocol.FileChanged, "文件分片顺序或大小不一致"));
                 DetachStreamLocked(stream);
-                return;
+                return false;
             }
-            stream.PendingRequest = false;
             stream.ExpectedDeliveryOffset = offset + payloadLength;
-            stream.Events.Writer.TryWrite(new DataEvent(offset, payload));
+            stream.Events.Writer.TryWrite(new DataEvent(offset, bytes, 16, payloadLength));
+            return true;
         }
     }
 
@@ -646,7 +665,7 @@ public sealed class BrowserRelayHub
                     await FinishStreamAsync(stream, "SOURCE_ERROR");
                     throw MapSourceError(error);
                 case DataEvent data:
-                    return new ContentStream(this, stream, data.Bytes);
+                    return new ContentStream(this, stream, data);
                 default:
                     await FinishStreamAsync(stream, "SOURCE_ERROR");
                     throw new RelayException(502, RelayProtocol.SourceReadFailed, "文件源读取失败");
@@ -686,9 +705,6 @@ public sealed class BrowserRelayHub
             if (offset >= size) return false;
             var length = (int)Math.Min(ChunkBytes, size - offset);
             stream.NextRequestOffset = offset + length;
-            stream.PendingRequestOffset = offset;
-            stream.PendingRequestLength = length;
-            stream.PendingRequest = true;
             request = JsonSerializer.Serialize(new
             {
                 type = "read",
@@ -770,15 +786,22 @@ public sealed class BrowserRelayHub
     {
         private readonly BrowserRelayHub hub;
         private readonly RelayStream stream;
-        private byte[]? currentChunk;
+        private byte[]? currentBuffer;
+        private int currentChunkOffset;
+        private int currentChunkLength;
         private int currentPos;
         private bool disposed;
 
-        internal ContentStream(BrowserRelayHub hub, RelayStream stream, byte[]? firstChunk)
+        internal ContentStream(BrowserRelayHub hub, RelayStream stream, DataEvent? firstChunk)
         {
             this.hub = hub;
             this.stream = stream;
-            currentChunk = firstChunk;
+            if (firstChunk is not null)
+            {
+                currentBuffer = firstChunk.Buffer;
+                currentChunkOffset = firstChunk.PayloadOffset;
+                currentChunkLength = firstChunk.PayloadLength;
+            }
         }
 
         public string FileName => stream.Entry.Name;
@@ -801,7 +824,7 @@ public sealed class BrowserRelayHub
         {
             if (disposed) throw new ObjectDisposedException(nameof(ContentStream));
             if (buffer.Length == 0) return 0;
-            if (currentChunk is null)
+            if (currentBuffer is null)
             {
                 if (stream.DeliveredBytes >= stream.Entry.Size) return 0;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -820,24 +843,44 @@ public sealed class BrowserRelayHub
                     case ErrorEvent error:
                         throw new IOException($"relay source error: {error.Code}");
                     case DataEvent data:
-                        currentChunk = data.Bytes;
+                        currentBuffer = data.Buffer;
+                        currentChunkOffset = data.PayloadOffset;
+                        currentChunkLength = data.PayloadLength;
                         currentPos = 0;
                         break;
                 }
             }
-            var chunk = currentChunk!;
-            var available = chunk.Length - currentPos;
+            var chunk = currentBuffer!;
+            var available = currentChunkLength - currentPos;
             var count = Math.Min(buffer.Length, available);
-            chunk.AsSpan(currentPos, count).CopyTo(buffer.Span);
+            chunk.AsSpan(currentChunkOffset + currentPos, count).CopyTo(buffer.Span);
             currentPos += count;
             lock (hub.gate) stream.DeliveredBytes += count;
-            if (currentPos >= chunk.Length)
+            if (currentPos >= currentChunkLength)
             {
-                currentChunk = null;
-                currentPos = 0;
+                ReleaseCurrentBuffer();
                 await hub.IssueNextReadAsync(stream, cancellationToken);
             }
             return count;
+        }
+
+        private void ReleaseCurrentBuffer()
+        {
+            var buffer = currentBuffer;
+            currentBuffer = null;
+            currentChunkOffset = 0;
+            currentChunkLength = 0;
+            currentPos = 0;
+            if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        private void DrainPendingBuffers()
+        {
+            ReleaseCurrentBuffer();
+            while (stream.Events.Reader.TryRead(out var value))
+            {
+                if (value is DataEvent data) ArrayPool<byte>.Shared.Return(data.Buffer);
+            }
         }
 
         public override void Flush() { }
@@ -851,6 +894,7 @@ public sealed class BrowserRelayHub
             disposed = true;
             if (disposing)
             {
+                DrainPendingBuffers();
                 _ = hub.FinishStreamAsync(stream, "DOWNLOADER_ABORTED");
             }
             base.Dispose(disposing);
@@ -860,9 +904,11 @@ public sealed class BrowserRelayHub
         {
             if (disposed) return;
             disposed = true;
+            DrainPendingBuffers();
             await hub.FinishStreamAsync(stream, "DOWNLOADER_ABORTED");
             GC.SuppressFinalize(this);
         }
     }
+
 }
 

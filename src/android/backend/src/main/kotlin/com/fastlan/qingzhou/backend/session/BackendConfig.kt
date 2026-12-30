@@ -35,8 +35,8 @@ data class BackendConfig(
         require(offerTtlMillis in 1..maxOfferLifetimeMillis) { "offerTtlMillis out of range" }
         require(maxPendingDownloadRequests >= 1) { "maxPendingDownloadRequests must be positive" }
         require(downloadRequestPollMillis >= 10L) { "downloadRequestPollMillis too small" }
-        require(relayChunkBytes in 4 * 1024..256 * 1024) { "relayChunkBytes out of range" }
-        require(relayWindow == 1) { "relayWindow is fixed at 1 for the serial relay protocol" }
+        require(relayChunkBytes in 4 * 1024..1024 * 1024) { "relayChunkBytes out of range" }
+        require(relayWindow in 1..16) { "relayWindow out of range" }
         require(relayMaxStreamsPerFile >= 1 && relayMaxStreamsPerSession >= 1 && relayMaxStreamsGlobal >= 1) {
             "relay stream limits must be positive"
         }

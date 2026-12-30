@@ -12,12 +12,14 @@
     this.ws = null;
     this.helloAcked = false;
     this.chunkBytes = 65536;
+    this.windowSize = 8;
     this.nextClientId = 1;
     this.pending = [];
     this.registerMap = {};
     this.filesById = {};
-    this.streamQueues = {};
+    this.streamStates = {};
     this.abortedStreams = {};
+    this.framePool = [];
     this.closedByUser = false;
     this.lastHiddenNoticeAt = 0;
   }
@@ -62,8 +64,9 @@
       self.pending = [];
       self.registerMap = {};
       self.filesById = {};
-      self.streamQueues = {};
+      self.streamStates = {};
       self.abortedStreams = {};
+      self.framePool = [];
       self.closedByUser = false;
       self.onFilesChanged();
       if (!wasUserStop && hadFiles) {
@@ -106,6 +109,10 @@
     if (msg.type === "hello_ack") {
       this.helloAcked = true;
       this.chunkBytes = msg.chunkBytes || 65536;
+      var negotiatedWindow = Number(msg.window);
+      this.windowSize = isFinite(negotiatedWindow) && negotiatedWindow >= 1
+        ? Math.min(Math.floor(negotiatedWindow), 16)
+        : 8;
       this.sendRegister();
     } else if (msg.type === "registered") {
       var self = this;
@@ -131,55 +138,129 @@
       this.handleRead(msg);
     } else if (msg.type === "abort_stream") {
       this.abortedStreams[msg.streamId] = true;
-      delete this.streamQueues[msg.streamId];
+      delete this.streamStates[msg.streamId];
     } else if (msg.type === "stream_complete") {
-      delete this.streamQueues[msg.streamId];
+      delete this.streamStates[msg.streamId];
+      delete this.abortedStreams[msg.streamId];
     }
   };
 
   BrowserSourceClient.prototype.handleRead = function (msg) {
-    var self = this;
     var streamId = msg.streamId;
-    var previous = this.streamQueues[streamId] || Promise.resolve();
-    var task = previous.then(function () {
-      if (self.abortedStreams[streamId]) return;
-      var entry = self.filesById[msg.fileId];
-      if (!entry || !entry.file) {
-        self.sendControl({ type: "stream_error", streamId: streamId, code: "UNKNOWN_FILE", message: "文件不可用" });
+    if (this.abortedStreams[streamId]) return;
+    var entry = this.filesById[msg.fileId];
+    if (!entry || !entry.file) {
+      this.sendControl({ type: "stream_error", streamId: streamId, code: "UNKNOWN_FILE", message: "文件不可用" });
+      return;
+    }
+    var file = entry.file;
+    var offset = Number(msg.offset);
+    var length = Number(msg.length);
+    if (!isFinite(offset) || !isFinite(length) || offset < 0 || length <= 0 ||
+        offset + length > file.size || offset + length !== Math.floor(offset + length)) {
+      this.sendControl({ type: "stream_error", streamId: streamId, code: "FILE_CHANGED", message: "文件大小已变化" });
+      return;
+    }
+    var state = this.streamStates[streamId];
+    if (!state) {
+      state = this.streamStates[streamId] = { items: [], active: 0, failed: false };
+    }
+    state.items.push({
+      offset: offset,
+      length: length,
+      file: file,
+      started: false,
+      done: false,
+      buffer: null,
+      errorCode: null
+    });
+    this.pumpStreamReads(streamId, state);
+  };
+
+  /**
+   * Start up to `windowSize` concurrent slice reads for one stream. Results are sent strictly in
+   * request order by flushStreamReads, so the host's sequential offset check still holds while
+   * browser file I/O is pipelined across multiple chunks.
+   */
+  BrowserSourceClient.prototype.pumpStreamReads = function (streamId, state) {
+    var self = this;
+    if (state.failed || this.abortedStreams[streamId]) return;
+    var limit = Math.max(1, Math.min(this.windowSize || 8, 16));
+    for (var i = 0; i < state.items.length && state.active < limit; i++) {
+      var item = state.items[i];
+      if (item.started) continue;
+      item.started = true;
+      state.active++;
+      (function (current) {
+        current.file.slice(current.offset, current.offset + current.length).arrayBuffer().then(function (buffer) {
+          state.active--;
+          if (self.streamStates[streamId] !== state || self.abortedStreams[streamId] || state.failed) return;
+          if (buffer.byteLength !== current.length) {
+            current.errorCode = "FILE_CHANGED";
+          } else {
+            current.buffer = buffer;
+          }
+          current.done = true;
+          self.flushStreamReads(streamId, state);
+          self.pumpStreamReads(streamId, state);
+        }).catch(function () {
+          state.active--;
+          if (self.streamStates[streamId] !== state || self.abortedStreams[streamId] || state.failed) return;
+          current.errorCode = "SOURCE_READ_FAILED";
+          current.done = true;
+          self.flushStreamReads(streamId, state);
+          self.pumpStreamReads(streamId, state);
+        });
+      })(item);
+    }
+  };
+
+  BrowserSourceClient.prototype.flushStreamReads = function (streamId, state) {
+    if (state.failed || this.abortedStreams[streamId]) return;
+    while (state.items.length > 0) {
+      var item = state.items[0];
+      if (!item.done) break;
+      state.items.shift();
+      if (item.errorCode) {
+        state.failed = true;
+        state.items.length = 0;
+        this.sendControl({
+          type: "stream_error",
+          streamId: streamId,
+          code: item.errorCode,
+          message: item.errorCode === "FILE_CHANGED" ? "文件长度已变化" : "文件不可读"
+        });
         return;
       }
-      var file = entry.file;
-      var offset = Number(msg.offset);
-      var length = Number(msg.length);
-      if (!isFinite(offset) || !isFinite(length) || offset < 0 || length <= 0 ||
-          offset + length > file.size || offset + length !== Math.floor(offset + length)) {
-        self.sendControl({ type: "stream_error", streamId: streamId, code: "FILE_CHANGED", message: "文件大小已变化" });
-        return;
+      this.sendBinaryFrame(streamId, item.offset, item.buffer);
+    }
+    if (!state.items.length && state.active === 0 && !state.failed) {
+      delete this.streamStates[streamId];
+    }
+  };
+
+  BrowserSourceClient.prototype.acquireFrame = function (totalLength) {
+    if (!this.framePool) this.framePool = [];
+    for (var i = 0; i < this.framePool.length; i++) {
+      if (this.framePool[i].bytes.length === totalLength) {
+        return this.framePool.splice(i, 1)[0];
       }
-      return file.slice(offset, offset + length).arrayBuffer().then(function (buffer) {
-        if (self.abortedStreams[streamId]) return;
-        if (buffer.byteLength !== length) {
-          self.sendControl({ type: "stream_error", streamId: streamId, code: "FILE_CHANGED", message: "文件长度已变化" });
-          return;
-        }
-        self.sendBinaryFrame(streamId, offset, buffer);
-      }).catch(function () {
-        self.sendControl({ type: "stream_error", streamId: streamId, code: "SOURCE_READ_FAILED", message: "文件不可读" });
-      });
-    }).catch(function () {
-      // Keep the per-stream queue alive for subsequent requests.
-    });
-    this.streamQueues[streamId] = task;
-    task.then(function () {
-      if (self.streamQueues[streamId] === task) delete self.streamQueues[streamId];
-      delete self.abortedStreams[streamId];
-    });
+    }
+    var buffer = new ArrayBuffer(totalLength);
+    return { buffer: buffer, bytes: new Uint8Array(buffer), view: new DataView(buffer) };
+  };
+
+  BrowserSourceClient.prototype.releaseFrame = function (entry) {
+    if (!this.framePool) this.framePool = [];
+    if (this.framePool.length < 8) this.framePool.push(entry);
   };
 
   BrowserSourceClient.prototype.sendBinaryFrame = function (streamId, offset, buffer) {
     if (!this.ws || this.ws.readyState !== 1) return;
-    var header = new ArrayBuffer(16);
-    var view = new DataView(header);
+    var total = 16 + buffer.byteLength;
+    var entry = this.acquireFrame(total);
+    var bytes = entry.bytes;
+    var view = entry.view;
     view.setUint32(0, streamId, false);
     view.setUint8(4, 0);
     view.setUint8(5, 0);
@@ -193,10 +274,12 @@
       view.setUint32(8, high, false);
       view.setUint32(12, low, false);
     }
-    var frame = new Uint8Array(16 + buffer.byteLength);
-    frame.set(new Uint8Array(header), 0);
-    frame.set(new Uint8Array(buffer), 16);
-    this.ws.send(frame.buffer);
+    bytes.set(new Uint8Array(buffer), 16);
+    try {
+      this.ws.send(entry.buffer);
+    } finally {
+      this.releaseFrame(entry);
+    }
   };
 
   BrowserSourceClient.prototype.sendControl = function (object) {
@@ -210,8 +293,9 @@
     this.pending = [];
     this.registerMap = {};
     this.filesById = {};
-    this.streamQueues = {};
+    this.streamStates = {};
     this.abortedStreams = {};
+    this.framePool = [];
     if (this.ws) {
       var ws = this.ws;
       this.ws = null;

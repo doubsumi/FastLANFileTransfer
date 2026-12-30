@@ -111,7 +111,7 @@ internal class LocalHttpServer(
         install(WebSockets) {
             pingPeriod = 10.seconds
             timeout = 30.seconds
-            maxFrameSize = 256L * 1024
+            maxFrameSize = 1024L * 1024
             masking = false
         }
         routing {

@@ -1092,25 +1092,27 @@ class QingzhouEngine(
             // without cancelling the coroutine that awaits downloadRemoteFile().
             val result = coroutineScope {
                 val task: Deferred<DownloadedTransfer> = async {
-                    httpClient.download(
-                        endpoint = HttpEndpoint(device.hostAddress, device.httpPort),
-                        fileId = fileId,
-                        publicContent = publicContent,
-                        inviteToken = inviteToken,
-                        createSink = { contentLength ->
-                            control.updateTotalBytes(contentLength)
-                            val pending = try {
-                                receiveStore.createPending(safeName)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: DestinationUnavailableException) {
-                                throw e
-                            } catch (e: Exception) {
-                                throw DestinationUnavailableException("cannot create pending receive payload", e)
+                    withContext(Dispatchers.IO) {
+                        httpClient.download(
+                            endpoint = HttpEndpoint(device.hostAddress, device.httpPort),
+                            fileId = fileId,
+                            publicContent = publicContent,
+                            inviteToken = inviteToken,
+                            createSink = { contentLength ->
+                                control.updateTotalBytes(contentLength)
+                                val pending = try {
+                                    receiveStore.createPending(safeName)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: DestinationUnavailableException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    throw DestinationUnavailableException("cannot create pending receive payload", e)
+                                }
+                                ReceiveSink(control, pending).also { receiveSink = it }
                             }
-                            ReceiveSink(control, pending).also { receiveSink = it }
-                        }
-                    )
+                        )
+                    }
                 }
                 handle.job = task
                 if (handle.cancelledByCaller) task.cancel()
@@ -1324,43 +1326,67 @@ class QingzhouEngine(
         } catch (e: Exception) {
             return TransferOutcome.Failed(null, ErrorCode.SOURCE_READ_FAILED, UserMessages.CONNECT_FAILED)
         }
+        val safeName = FileNamePolicy.sanitize(relay.relayName)
         val pending = try {
-            receiveStore.createPending(FileNamePolicy.sanitize(relay.relayName))
+            receiveStore.createPending(safeName)
         } catch (e: Exception) {
-            relay.close()
+            runCatching { relay.close() }
             return TransferOutcome.Failed(null, ErrorCode.DESTINATION_UNAVAILABLE, UserMessages.DESTINATION_UNAVAILABLE)
         }
+        val transferId = randomId()
+        val control = board.begin(
+            transferId = transferId,
+            direction = TransferDirection.RECEIVE,
+            fileName = safeName,
+            peerDeviceId = null,
+            peerDeviceName = "浏览器在线源",
+            totalBytes = relay.lengthBytes?.takeIf { it >= 0 }
+        )
+        var terminalRecorded = false
         var committed = false
         try {
             val buffer = ByteArray(config.transferBufferBytes)
             var total = 0L
             withContext(Dispatchers.IO) {
-                try {
-                    val input = relay.input
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        if (read == 0) continue
-                        pending.write(buffer, 0, read)
-                        total += read
-                    }
-                } finally {
-                    runCatching { relay.close() }
+                val input = relay.input
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    pending.write(buffer, 0, read)
+                    total += read
+                    control.addBytes(read)
                 }
             }
             val savedName = pending.commit()
+            board.complete(control, savedName)
+            terminalRecorded = true
             committed = true
-            return TransferOutcome.Completed(randomId(), savedName, total)
+            return TransferOutcome.Completed(transferId, savedName, total)
         } catch (e: CancellationException) {
+            withContext(NonCancellable) {
+                if (!terminalRecorded) {
+                    board.cancel(control, UserMessages.TRANSFER_CANCELLED)
+                    terminalRecorded = true
+                }
+            }
             throw e
         } catch (e: Exception) {
-            return TransferOutcome.Failed(null, ErrorCode.SOURCE_READ_FAILED, ErrorCode.SOURCE_READ_FAILED.userMessage)
-        } finally {
-            if (!committed) {
-                withContext(NonCancellable) {
-                    runCatching { pending.abort() }
+            val code = ErrorCode.SOURCE_READ_FAILED
+            val message = code.userMessage
+            withContext(NonCancellable) {
+                if (!terminalRecorded) {
+                    board.fail(control, code, message)
+                    terminalRecorded = true
                 }
+            }
+            return TransferOutcome.Failed(transferId, code, message)
+        } finally {
+            withContext(NonCancellable) {
+                if (!terminalRecorded) board.cancel(control, UserMessages.TRANSFER_CANCELLED)
+                if (!committed) runCatching { pending.abort() }
+                runCatching { relay.close() }
             }
         }
     }
@@ -1384,24 +1410,40 @@ class QingzhouEngine(
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     if (handle.cancelledByCaller) throw CancellationException("transfer cancelled")
-                    val wanted = if (expected != null) {
+                    val wantedTotal = if (expected != null) {
                         val remaining = expected - total
                         if (remaining <= 0) break
                         remaining.coerceAtMost(buffer.size.toLong()).toInt()
                     } else {
                         buffer.size
                     }
-                    val read = input.read(buffer, 0, wanted)
-                    if (read < 0) {
+                    // Fill a full batch before writing to the response channel; ContentResolver and
+                    // relay InputStreams may return small reads, which would otherwise cause many
+                    // small socket writes per chunk.
+                    var filled = 0
+                    var eof = false
+                    while (filled < wantedTotal) {
+                        currentCoroutineContext().ensureActive()
+                        if (handle.cancelledByCaller) throw CancellationException("transfer cancelled")
+                        val read = input.read(buffer, filled, wantedTotal - filled)
+                        if (read < 0) {
+                            eof = true
+                            break
+                        }
+                        if (read == 0) continue
+                        filled += read
+                    }
+                    if (filled > 0) {
+                        write(buffer, 0, filled)
+                        total += filled
+                        control.addBytes(filled)
+                    }
+                    if (eof) {
                         if (expected != null && total < expected) {
                             throw IOException("source ended after $total of $expected bytes")
                         }
                         break
                     }
-                    if (read == 0) continue
-                    write(buffer, 0, read)
-                    total += read
-                    control.addBytes(read)
                 }
             }
             board.complete(control)

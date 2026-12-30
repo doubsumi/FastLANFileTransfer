@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Net.Http;
 using Qingzhou.Windows.Domain.Contracts;
 
@@ -45,7 +45,7 @@ public sealed class StreamingTransferService : ITransferService
             await using var input = !string.IsNullOrEmpty(inviteToken) && inviteFileId is Guid inviteFile
                 ? InviteCrypto.CreateDecryptingStream(responseStream, inviteToken, inviteFile)
                 : responseStream;
-            var buffer = new byte[256 * 1024];
+            var buffer = new byte[1024 * 1024];
             var total = 0L;
             var length = response.Content.Headers.ContentLength;
             {
@@ -54,14 +54,23 @@ public sealed class StreamingTransferService : ITransferService
                     FileMode.Create,
                     FileAccess.Write,
                     FileShare.None,
-                    256 * 1024,
+                    1024 * 1024,
                     FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-                int read;
-                while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
+                // Accumulate socket reads into full 1 MiB batches before writing; NetworkStream and
+                // the decrypting stream may return small fragments per ReadAsync.
+                while (true)
                 {
-                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                    total += read;
+                    var filled = 0;
+                    while (filled < buffer.Length)
+                    {
+                        var read = await input.ReadAsync(buffer.AsMemory(filled, buffer.Length - filled), cancellationToken);
+                        if (read == 0) break;
+                        filled += read;
+                    }
+                    if (filled == 0) break;
+                    await output.WriteAsync(buffer.AsMemory(0, filled), cancellationToken);
+                    total += filled;
                     yield return new TransferProgress(transferId, fileName, total, length, false, null);
                 }
 

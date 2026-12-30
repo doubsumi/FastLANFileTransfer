@@ -1,4 +1,6 @@
-using System.IO;
+﻿using System.IO;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -46,10 +48,13 @@ public static class InviteCrypto
 
     private sealed class AesCtrStream : Stream
     {
+        private const int BatchBytes = 64 * 1024;
         private readonly Stream inner;
         private readonly Aes aes;
         private readonly byte[] counter;
         private readonly byte[] keystream = new byte[16];
+        private readonly byte[] counterBatch = new byte[BatchBytes];
+        private readonly byte[] keyBatch = new byte[BatchBytes];
         private int keystreamPosition = 16;
         private bool disposed;
 
@@ -90,16 +95,55 @@ public static class InviteCrypto
 
         private void Transform(Span<byte> data)
         {
-            for (var i = 0; i < data.Length; i++)
+            var offset = 0;
+            if (keystreamPosition < 16)
             {
-                if (keystreamPosition == 16)
-                {
-                    aes.EncryptEcb(counter, keystream, PaddingMode.None);
-                    IncrementCounter();
-                    keystreamPosition = 0;
-                }
-                data[i] ^= keystream[keystreamPosition++];
+                var take = Math.Min(16 - keystreamPosition, data.Length);
+                for (var i = 0; i < take; i++) data[i] ^= keystream[keystreamPosition + i];
+                keystreamPosition += take;
+                offset = take;
             }
+
+            var blocks = (data.Length - offset) / 16;
+            while (blocks > 0)
+            {
+                var batchBlocks = Math.Min(blocks, BatchBytes / 16);
+                var batchLength = batchBlocks * 16;
+                var counters = counterBatch.AsSpan(0, batchLength);
+                for (var b = 0; b < batchBlocks; b++)
+                {
+                    counter.CopyTo(counters.Slice(b * 16, 16));
+                    IncrementCounter();
+                }
+                aes.EncryptEcb(counters, keyBatch.AsSpan(0, batchLength), PaddingMode.None);
+                XorInPlace(data.Slice(offset, batchLength), keyBatch.AsSpan(0, batchLength));
+                offset += batchLength;
+                blocks -= batchBlocks;
+            }
+
+            var remaining = data.Length - offset;
+            if (remaining > 0)
+            {
+                aes.EncryptEcb(counter, keystream, PaddingMode.None);
+                IncrementCounter();
+                for (var i = 0; i < remaining; i++) data[offset + i] ^= keystream[i];
+                keystreamPosition = remaining;
+            }
+        }
+
+        private static void XorInPlace(Span<byte> target, ReadOnlySpan<byte> key)
+        {
+            var i = 0;
+            if (Vector.IsHardwareAccelerated)
+            {
+                var vectorSize = Vector<byte>.Count;
+                var vectorBytes = target.Length - (target.Length % vectorSize);
+                var targetVectors = MemoryMarshal.Cast<byte, Vector<byte>>(target[..vectorBytes]);
+                var keyVectors = MemoryMarshal.Cast<byte, Vector<byte>>(key[..vectorBytes]);
+                for (var v = 0; v < targetVectors.Length; v++) targetVectors[v] ^= keyVectors[v];
+                i = vectorBytes;
+            }
+            for (; i < target.Length; i++) target[i] ^= key[i];
         }
 
         private void IncrementCounter()

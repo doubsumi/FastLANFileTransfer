@@ -1,4 +1,4 @@
-<Window x:Class="Qingzhou.Windows.Presentation.Wpf.MainWindow"
+﻿<Window x:Class="Qingzhou.Windows.Presentation.Wpf.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="轻舟" Width="1120" Height="760" MinWidth="1040" MinHeight="640"

@@ -13,7 +13,7 @@ object Protocol {
     const val PRESENCE_INTERVAL_MILLIS = 3_000L
     const val DEVICE_TIMEOUT_MILLIS = 10_000L
     const val OFFER_TTL_MILLIS = 60_000L
-    const val RECOMMENDED_TRANSFER_BUFFER_BYTES = 256 * 1024
+    const val RECOMMENDED_TRANSFER_BUFFER_BYTES = 1024 * 1024
 
     const val MAX_PRESENCE_BYTES = 1200
     const val MAX_OFFER_BODY_BYTES = 16 * 1024
@@ -36,8 +36,8 @@ object Protocol {
     /** Browser online-source relay (WebSocket) endpoint under API_PREFIX. */
     const val RELAY_PATH = "/browser-source"
     const val RELAY_PROTOCOL_VERSION = 1
-    const val RELAY_CHUNK_BYTES = 64 * 1024
-    const val RELAY_WINDOW = 1
+    const val RELAY_CHUNK_BYTES = 512 * 1024
+    const val RELAY_WINDOW = 4
     const val RELAY_MAX_STREAMS_PER_FILE = 4
     const val RELAY_MAX_STREAMS_PER_SESSION = 8
     const val RELAY_MAX_STREAMS_GLOBAL = 16

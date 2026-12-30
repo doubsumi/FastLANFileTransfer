@@ -93,7 +93,13 @@ private data class RelayStreamCompleteDto(
 )
 
 internal sealed interface RelayEvent {
-    data class Data(val offset: Long, val bytes: ByteArray) : RelayEvent
+    /** [bytes] may contain the 16-byte frame header; only [payloadOffset]..+[payloadLength] is data. */
+    data class Data(
+        val offset: Long,
+        val bytes: ByteArray,
+        val payloadOffset: Int = 0,
+        val payloadLength: Int = bytes.size
+    ) : RelayEvent
     data class Error(val code: String, val message: String? = null) : RelayEvent
 }
 
@@ -356,8 +362,8 @@ class BrowserRelayHub(
             abortStreamById(session, streamId, "PROTOCOL_ERROR")
             return
         }
-        val payload = ByteArray(payloadLength)
-        System.arraycopy(bytes, 16, payload, 0, payloadLength)
+        // Keep one frame buffer: RelayInputStream slices payloadOffset=16 directly instead of
+        // allocating and copying a second payload array per chunk.
         synchronized(lock) {
             val stream = session.streams[streamId] ?: return
             if (stream.closed || stream.failedCode != null) return
@@ -371,7 +377,7 @@ class BrowserRelayHub(
                 return
             }
             stream.expectedDeliveryOffset = offset + payloadLength
-            stream.events.offer(RelayEvent.Data(offset, payload))
+            stream.events.offer(RelayEvent.Data(offset, bytes, 16, payloadLength))
         }
     }
 
@@ -617,11 +623,15 @@ class BrowserRelayHub(
         internal val stream: RelayStream
     ) : InputStream() {
         private var currentChunk: ByteArray? = null
+        private var currentChunkOffset = 0
+        private var currentChunkLength = 0
         private var currentPos = 0
         private var closed = false
 
         internal fun prime(data: RelayEvent.Data) {
             currentChunk = data.bytes
+            currentChunkOffset = data.payloadOffset
+            currentChunkLength = data.payloadLength
             currentPos = 0
         }
 
@@ -641,19 +651,20 @@ class BrowserRelayHub(
                 when (event) {
                     is RelayEvent.Error -> throw IOException("relay source error: ${event.code}")
                     is RelayEvent.Data -> {
-                        currentChunk = event.bytes
-                        currentPos = 0
+                        prime(event)
                     }
                 }
             }
             val chunk = currentChunk!!
-            val available = chunk.size - currentPos
+            val available = currentChunkLength - currentPos
             val count = minOf(len, available)
-            System.arraycopy(chunk, currentPos, b, off, count)
+            System.arraycopy(chunk, currentChunkOffset + currentPos, b, off, count)
             currentPos += count
             synchronized(hub.lock) { stream.deliveredBytes += count }
-            if (currentPos >= chunk.size) {
+            if (currentPos >= currentChunkLength) {
                 currentChunk = null
+                currentChunkOffset = 0
+                currentChunkLength = 0
                 currentPos = 0
                 hub.requestNextAsync(stream)
             }

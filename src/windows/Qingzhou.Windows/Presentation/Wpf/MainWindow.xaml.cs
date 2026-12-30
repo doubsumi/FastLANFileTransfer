@@ -1,4 +1,4 @@
-using Microsoft.Win32;
+﻿using Microsoft.Win32;
 using Qingzhou.Windows.Application;
 using Qingzhou.Windows.Domain.Contracts;
 using Qingzhou.Windows.Infrastructure.Networking;
@@ -29,7 +29,7 @@ public partial class MainWindow : Window
     private readonly SessionState session;
     private readonly UdpDiscoveryService discovery;
     private readonly LocalHttpHost httpHost;
-    private readonly HttpClient httpClient = new() { Timeout = TimeSpan.FromMinutes(10) };
+    private readonly HttpClient httpClient = LanHttpClientFactory.Create(TimeSpan.FromMinutes(10));
     private readonly WindowsFileStore fileStore = new();
     private readonly AppSettings settings = SettingsStore.Load();
 
@@ -1256,28 +1256,77 @@ public partial class MainWindow : Window
     /// </summary>
     private async Task DownloadLocalRelayFileAsync(RemoteFileDto file)
     {
+        downloadCts?.Cancel();
+        downloadCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        downloadCts = cts;
         BrowserRelayHub.ContentStream relay;
         try
         {
-            relay = await httpHost.RelayHub.OpenStreamAsync(file.FileId, CancellationToken.None);
+            relay = await httpHost.RelayHub.OpenStreamAsync(file.FileId, cts.Token);
         }
         catch (RelayException exception)
         {
+            if (ReferenceEquals(downloadCts, cts)) { downloadCts = null; cts.Dispose(); }
             ShowToast(exception.Message);
+            return;
+        }
+        catch (OperationCanceledException)
+        {
+            if (ReferenceEquals(downloadCts, cts)) { downloadCts = null; cts.Dispose(); }
             return;
         }
         await using (relay)
         {
+            TransferIcon.Text = "\uE896";
+            TransferStatusText.Text = "正在接收";
+            TransferPeerText.Text = "· 来自 浏览器在线源";
+            TransferFileText.Text = relay.FileName;
+            var knownTotal = relay.ContentLength > 0;
+            TransferProgressBar.Value = 0;
+            TransferBytesText.Text = knownTotal ? $"0 B / {FormatFileSize(relay.ContentLength)}" : "已接收 0 B";
+            TransferSpeedText.Text = "";
+            TransferDock.Visibility = Visibility.Visible;
+            var stopwatch = Stopwatch.StartNew();
+            long lastUiMillis = -1000;
+            double windowStartSeconds = 0;
+            long windowStartBytes = 0;
+            double speedBytesPerSecond = 0;
+            var received = 0L;
             try
             {
-                var partPath = await fileStore.CreatePartAsync(relay.FileName, CancellationToken.None);
+                var partPath = await fileStore.CreatePartAsync(relay.FileName, cts.Token);
                 try
                 {
                     await using (var output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None,
-                        256 * 1024, FileOptions.Asynchronous))
+                        1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
                     {
-                        await relay.CopyToAsync(output, 256 * 1024);
-                        await output.FlushAsync();
+                        var buffer = new byte[1024 * 1024];
+                        while (true)
+                        {
+                            var read = await relay.ReadAsync(buffer.AsMemory(0, buffer.Length), cts.Token);
+                            if (read == 0) break;
+                            await output.WriteAsync(buffer.AsMemory(0, read), cts.Token);
+                            received += read;
+                            var seconds = stopwatch.Elapsed.TotalSeconds;
+                            var nowMillis = stopwatch.ElapsedMilliseconds;
+                            if (nowMillis - lastUiMillis >= 250)
+                            {
+                                if (seconds - windowStartSeconds >= 1.0)
+                                {
+                                    speedBytesPerSecond = Math.Max(0, (received - windowStartBytes) / (seconds - windowStartSeconds));
+                                    windowStartBytes = received;
+                                    windowStartSeconds = seconds;
+                                }
+                                else if (seconds >= 0.25 && speedBytesPerSecond <= 0)
+                                {
+                                    speedBytesPerSecond = received / seconds;
+                                }
+                                lastUiMillis = nowMillis;
+                                UpdateTransferDock(received, knownTotal ? relay.ContentLength : null, speedBytesPerSecond);
+                            }
+                        }
+                        await output.FlushAsync(cts.Token);
                     }
                 }
                 catch
@@ -1286,16 +1335,41 @@ public partial class MainWindow : Window
                     throw;
                 }
                 var savedPath = await fileStore.CommitPartAsync(partPath, relay.FileName, CancellationToken.None);
+                TransferDock.Visibility = Visibility.Collapsed;
                 RefreshDownloadHistory();
                 ShowToast($"已下载「{Path.GetFileName(savedPath)}」到 Downloads/轻舟");
             }
+            catch (OperationCanceledException)
+            {
+                if (ReferenceEquals(downloadCts, cts))
+                {
+                    TransferDock.Visibility = Visibility.Collapsed;
+                    ShowToast($"已取消「{relay.FileName}」的传输");
+                }
+            }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                ShowToast("下载失败，请检查存储空间");
+                if (ReferenceEquals(downloadCts, cts))
+                {
+                    TransferDock.Visibility = Visibility.Collapsed;
+                    ShowToast("下载失败，请检查存储空间");
+                }
             }
             catch
             {
-                ShowToast("下载失败，请确认上传者页面仍保持打开");
+                if (ReferenceEquals(downloadCts, cts))
+                {
+                    TransferDock.Visibility = Visibility.Collapsed;
+                    ShowToast("下载失败，请确认上传者页面仍保持打开");
+                }
+            }
+            finally
+            {
+                if (ReferenceEquals(downloadCts, cts))
+                {
+                    downloadCts = null;
+                    cts.Dispose();
+                }
             }
         }
     }

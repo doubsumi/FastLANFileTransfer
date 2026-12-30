@@ -755,7 +755,7 @@ class EngineHttpTest {
         val badTtl = runCatching { BackendConfig(offerTtlMillis = 600_000, maxOfferLifetimeMillis = 60_000) }.exceptionOrNull()
         assertTrue(badTtl is IllegalArgumentException)
         val ok = BackendConfig()
-        assertEquals(256 * 1024, ok.transferBufferBytes)
+        assertEquals(1024 * 1024, ok.transferBufferBytes)
         assertEquals(250L, ok.progressIntervalMillis)
     }
 
