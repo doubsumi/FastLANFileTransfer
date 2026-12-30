@@ -12,8 +12,11 @@ import com.fastlan.qingzhou.backend.model.ContentUnavailableException
 import com.fastlan.qingzhou.backend.model.DestinationUnavailableException
 import com.fastlan.qingzhou.backend.model.DiagnosticSink
 import com.fastlan.qingzhou.backend.model.DiscoveredDevice
+import com.fastlan.qingzhou.backend.model.DownloadRequestCreateOutcome
+import com.fastlan.qingzhou.backend.model.DownloadRequestWaitOutcome
 import com.fastlan.qingzhou.backend.model.FileContentSource
 import com.fastlan.qingzhou.backend.model.FileVisibility
+import com.fastlan.qingzhou.backend.model.IncomingDownloadRequest
 import com.fastlan.qingzhou.backend.model.IncomingOffer
 import com.fastlan.qingzhou.backend.model.LocalDevice
 import com.fastlan.qingzhou.backend.model.OfferSendOutcome
@@ -36,12 +39,17 @@ import com.fastlan.qingzhou.backend.net.SystemNetworkEnvironment
 import com.fastlan.qingzhou.backend.net.UdpDiscoveryService
 import com.fastlan.qingzhou.backend.protocol.ApiException
 import com.fastlan.qingzhou.backend.protocol.DeviceInfoDto
+import com.fastlan.qingzhou.backend.protocol.DownloadRequestCreatedDto
+import com.fastlan.qingzhou.backend.protocol.DownloadRequestDto
+import com.fastlan.qingzhou.backend.protocol.DownloadRequestStatusDto
 import com.fastlan.qingzhou.backend.protocol.ErrorCode
 import com.fastlan.qingzhou.backend.protocol.IsoTime
 import com.fastlan.qingzhou.backend.protocol.OfferAcceptedDto
 import com.fastlan.qingzhou.backend.protocol.OfferRequestDto
 import com.fastlan.qingzhou.backend.protocol.Protocol
 import com.fastlan.qingzhou.backend.protocol.UserMessages
+import com.fastlan.qingzhou.backend.relay.BrowserRelayHub
+import com.fastlan.qingzhou.backend.relay.RelayContentStream
 import com.fastlan.qingzhou.backend.transfer.FileNamePolicy
 import com.fastlan.qingzhou.backend.transfer.InviteCrypto
 import com.fastlan.qingzhou.backend.transfer.TransferBoard
@@ -141,8 +149,6 @@ class PreparedUpload internal constructor(
 class QingzhouEngine(
     val localDevice: LocalDevice,
     private val receiveStore: ReceiveStore,
-    /** Separate store for browser-uploaded public-channel files; never the published list. */
-    private val publicUploadStore: ReceiveStore = receiveStore,
     private val networkEnvironment: NetworkEnvironment = SystemNetworkEnvironment(),
     private val config: BackendConfig = BackendConfig(),
     private val clock: () -> Long = System::currentTimeMillis,
@@ -155,6 +161,8 @@ class QingzhouEngine(
     )
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    /** Browser online-source registry + WebSocket relay (memory only, never writes to disk). */
+    val relayHub = BrowserRelayHub(scope, config, diagnostics, clock)
     private val httpClient = LanHttpClient(
         bufferBytes = config.transferBufferBytes,
         connectTimeoutMillis = config.httpConnectTimeoutMillis,
@@ -177,10 +185,6 @@ class QingzhouEngine(
     private val _publishedFiles = MutableStateFlow<List<SharedFileInfo>>(emptyList())
     val publishedFiles: StateFlow<List<SharedFileInfo>> = _publishedFiles.asStateFlow()
 
-    private val publicUploadLock = Any()
-    private val publicUploadSources = LinkedHashMap<String, FileContentSource>()
-    private val _publicUploads = MutableStateFlow<List<SharedFileInfo>>(emptyList())
-
     private data class Invite(val fileId: String, val targetAddress: String, val expiresAtEpochMillis: Long)
 
     private val inviteLock = Any()
@@ -193,24 +197,15 @@ class QingzhouEngine(
         }
     }
 
-    /** Browser-uploaded files: exposed only on the public channel, never in the published list. */
-    val publicUploads: StateFlow<List<SharedFileInfo>> = _publicUploads.asStateFlow()
+    /** Browser online-source files currently registered on this host (memory only). */
+    val relayFiles: StateFlow<List<SharedFileInfo>> get() = relayHub.files
 
-    private fun publicUploadSnapshotLocked() {
-        _publicUploads.value = publicUploadSources.values.map { source ->
-            SharedFileInfo(
-                fileId = source.fileId,
-                name = FileNamePolicy.sanitize(source.name),
-                sizeBytes = source.sizeBytes?.takeIf { it >= 0 },
-                modifiedAtEpochMillis = source.modifiedAtEpochMillis,
-                visibility = FileVisibility.PUBLIC
-            )
-        }
-    }
+    /** Whether [fileId] is currently a browser online source (not a locally published file). */
+    fun isRelayFile(fileId: String): Boolean = relayHub.findByFileId(fileId) != null
 
-    /** All local files shown on the public channel: public published files plus browser uploads. */
+    /** All local files shown on the public channel: public published files plus online browser sources. */
     fun publicChannelFiles(): List<SharedFileInfo> =
-        _publishedFiles.value.filter { it.visibility == FileVisibility.PUBLIC } + _publicUploads.value
+        _publishedFiles.value.filter { it.visibility == FileVisibility.PUBLIC } + relayHub.snapshot()
 
     private val offerLock = Any()
     private val pendingOffers = LinkedHashMap<String, IncomingOffer>()
@@ -220,6 +215,21 @@ class QingzhouEngine(
 
     private val _outgoingOffers = MutableStateFlow<List<OutgoingOffer>>(emptyList())
     val outgoingOffers: StateFlow<List<OutgoingOffer>> = _outgoingOffers.asStateFlow()
+
+    private enum class DownloadRequestState { WAITING_FOR_USER, APPROVED, REJECTED, EXPIRED }
+
+    private data class DownloadRequestRecord(
+        val request: IncomingDownloadRequest,
+        var state: DownloadRequestState = DownloadRequestState.WAITING_FOR_USER,
+        var inviteToken: String? = null,
+        var tokenExpiresAtEpochMillis: Long = 0L,
+        var completedAtEpochMillis: Long = 0L
+    )
+
+    private val downloadRequestLock = Any()
+    private val downloadRequests = LinkedHashMap<String, DownloadRequestRecord>()
+    private val _incomingDownloadRequests = MutableStateFlow<List<IncomingDownloadRequest>>(emptyList())
+    val incomingDownloadRequests: StateFlow<List<IncomingDownloadRequest>> = _incomingDownloadRequests.asStateFlow()
 
     private val _events = MutableSharedFlow<BackendEvent>(extraBufferCapacity = 32)
     val events: SharedFlow<BackendEvent> = _events.asSharedFlow()
@@ -231,17 +241,6 @@ class QingzhouEngine(
 
     private val handlesLock = Any()
     private val handles = HashMap<String, ActiveHandle>()
-
-    private class BrowserUploadHandle {
-        @Volatile
-        var aborted = false
-
-        @Volatile
-        var pending: PendingReceive? = null
-    }
-
-    private val browserUploadsLock = Any()
-    private val browserUploads = HashSet<BrowserUploadHandle>()
 
     @Volatile
     private var server: LocalHttpServer? = null
@@ -270,6 +269,7 @@ class QingzhouEngine(
             while (isActive) {
                 delay(config.offerSweepIntervalMillis)
                 sweepOffers()
+                sweepDownloadRequests()
             }
         }
     }
@@ -390,14 +390,6 @@ class QingzhouEngine(
                 } catch (e: Exception) {
                     diagnostics.log("pending receive cleanup failed: ${e.javaClass.simpleName}")
                 }
-                if (publicUploadStore !== receiveStore) {
-                    try {
-                        val removedUploads = publicUploadStore.cleanupOrphanedPending()
-                        if (removedUploads > 0) diagnostics.log("cleaned $removedUploads orphaned public uploads")
-                    } catch (e: Exception) {
-                        diagnostics.log("public upload cleanup failed: ${e.javaClass.simpleName}")
-                    }
-                }
             }
 
             val networks = try {
@@ -469,18 +461,9 @@ class QingzhouEngine(
                 .onFailure { diagnostics.log("discovery stop failed: ${it.javaClass.simpleName}") }
 
             cancelAllHandles()
-            abortBrowserUploads()
-            // Browser uploads live only for the sharing session; stopping sharing removes them all.
-            // Only the dedicated public-upload store is touched; a shared fallback receive store
-            // keeps its user downloads intact.
-            if (publicUploadStore !== receiveStore) {
-                runCatching { publicUploadStore.cleanupOrphanedPending() }
-                    .onFailure { diagnostics.log("public upload cleanup failed: ${it.javaClass.simpleName}") }
-            }
-            synchronized(publicUploadLock) {
-                publicUploadSources.clear()
-                publicUploadSnapshotLocked()
-            }
+            // Browser online sources only live while sharing; drop every session and in-memory entry.
+            runCatching { relayHub.closeAll() }
+                .onFailure { diagnostics.log("relay close failed: ${it.javaClass.simpleName}") }
 
             val currentServer = server
             server = null
@@ -495,6 +478,7 @@ class QingzhouEngine(
 
             val expiredIncoming = expireOffersForShutdown()
             expiredIncoming.forEach { _events.tryEmit(BackendEvent.IncomingOfferExpired(it.offerId, it.fileName)) }
+            expireDownloadRequestsForShutdown()
             board.clearFinished()
             _status.value = BackendStatus(ServiceState.OFFLINE)
         }
@@ -761,6 +745,287 @@ class QingzhouEngine(
     }
 
     // ---------------------------------------------------------------------------------------------
+    // Download requests (receiver-initiated private file access)
+    // ---------------------------------------------------------------------------------------------
+
+    private fun publishIncomingDownloadRequestsLocked() {
+        _incomingDownloadRequests.value = downloadRequests.values
+            .filter { it.state == DownloadRequestState.WAITING_FOR_USER }
+            .map { it.request }
+    }
+
+    private fun pruneDownloadRequestsLocked(now: Long): Boolean {
+        var changed = false
+        val iterator = downloadRequests.entries.iterator()
+        while (iterator.hasNext()) {
+            val record = iterator.next().value
+            if (record.state == DownloadRequestState.WAITING_FOR_USER && record.request.expiresAtEpochMillis <= now) {
+                record.state = DownloadRequestState.EXPIRED
+                record.completedAtEpochMillis = now
+                changed = true
+            } else if (record.state == DownloadRequestState.APPROVED && record.tokenExpiresAtEpochMillis <= now) {
+                record.state = DownloadRequestState.EXPIRED
+                record.completedAtEpochMillis = now
+                changed = true
+            } else if ((record.state == DownloadRequestState.REJECTED || record.state == DownloadRequestState.EXPIRED) &&
+                record.completedAtEpochMillis > 0 && record.completedAtEpochMillis + 5 * 60_000L <= now
+            ) {
+                iterator.remove()
+            }
+        }
+        return changed
+    }
+
+    private fun sweepDownloadRequests() {
+        val now = clock()
+        synchronized(downloadRequestLock) {
+            if (pruneDownloadRequestsLocked(now)) publishIncomingDownloadRequestsLocked()
+        }
+    }
+
+    private fun expireDownloadRequestsForShutdown() {
+        val now = clock()
+        synchronized(downloadRequestLock) {
+            var changed = false
+            for (record in downloadRequests.values) {
+                if (record.state == DownloadRequestState.WAITING_FOR_USER || record.state == DownloadRequestState.APPROVED) {
+                    record.state = DownloadRequestState.EXPIRED
+                    record.completedAtEpochMillis = now
+                    changed = true
+                }
+            }
+            if (changed) publishIncomingDownloadRequestsLocked()
+        }
+    }
+
+    /** Registers a peer's application to download one locally published file (user must approve). */
+    internal fun registerIncomingDownloadRequest(dto: DownloadRequestDto, remoteAddress: String): DownloadRequestCreatedDto {
+        val now = clock()
+        if (!isValidIdentifier(dto.requestId) || !isValidIdentifier(dto.requesterDeviceId) || !isValidIdentifier(dto.fileId)) {
+            throw ApiException(ErrorCode.INVALID_REQUEST, "下载申请内容无效")
+        }
+        val requesterName = dto.requesterDeviceName.trim()
+        if (requesterName.isEmpty() || requesterName.length > Protocol.MAX_DEVICE_NAME_LENGTH) {
+            throw ApiException(ErrorCode.INVALID_REQUEST, "下载申请内容无效")
+        }
+        val state = _status.value.state
+        if (state != ServiceState.ONLINE) {
+            throw if (state == ServiceState.OFFLINE) ApiException(ErrorCode.DEVICE_OFFLINE) else
+                ApiException(ErrorCode.SERVICE_UNAVAILABLE)
+        }
+        val file = synchronized(publishedLock) {
+            val entry = sources[dto.fileId] ?: return@synchronized null
+            SharedFileInfo(
+                fileId = dto.fileId,
+                name = FileNamePolicy.sanitize(entry.source.name),
+                sizeBytes = entry.source.sizeBytes?.takeIf { it >= 0 },
+                modifiedAtEpochMillis = entry.source.modifiedAtEpochMillis,
+                visibility = entry.visibility
+            )
+        } ?: throw ApiException(ErrorCode.FILE_NOT_FOUND)
+        val expiresAt = now + config.offerTtlMillis
+        synchronized(downloadRequestLock) {
+            if (pruneDownloadRequestsLocked(now)) publishIncomingDownloadRequestsLocked()
+            if (downloadRequests.containsKey(dto.requestId)) throw ApiException(ErrorCode.DUPLICATE_REQUEST)
+            val pendingCount = downloadRequests.values.count { it.state == DownloadRequestState.WAITING_FOR_USER }
+            if (pendingCount >= config.maxPendingDownloadRequests) {
+                throw ApiException(ErrorCode.SERVICE_UNAVAILABLE, "待处理申请过多，请稍后重试")
+            }
+            val request = IncomingDownloadRequest(
+                requestId = dto.requestId,
+                requesterDeviceId = dto.requesterDeviceId,
+                requesterDeviceName = requesterName,
+                fileId = file.fileId,
+                fileName = file.name,
+                fileSize = file.sizeBytes,
+                requesterAddress = remoteAddress,
+                expiresAtEpochMillis = expiresAt,
+                receivedAtEpochMillis = now
+            )
+            downloadRequests[dto.requestId] = DownloadRequestRecord(request)
+            if (downloadRequests.size > Protocol.OFFER_HISTORY_LIMIT) {
+                val excess = downloadRequests.size - Protocol.OFFER_HISTORY_LIMIT
+                val removable = downloadRequests.entries
+                    .filter { it.value.state != DownloadRequestState.WAITING_FOR_USER }
+                    .take(excess)
+                    .map { it.key }
+                removable.forEach { downloadRequests.remove(it) }
+            }
+            publishIncomingDownloadRequestsLocked()
+        }
+        return DownloadRequestCreatedDto(dto.requestId, "pending", IsoTime.format(expiresAt))
+    }
+
+    /** Source user pressed "同意": issues an invite token bound to the requester address and file. */
+    fun approveDownloadRequest(requestId: String): Boolean {
+        val now = clock()
+        synchronized(downloadRequestLock) {
+            if (pruneDownloadRequestsLocked(now)) publishIncomingDownloadRequestsLocked()
+            val record = downloadRequests[requestId] ?: return false
+            if (record.state != DownloadRequestState.WAITING_FOR_USER) return false
+            val exists = synchronized(publishedLock) { sources.containsKey(record.request.fileId) }
+            if (!exists) {
+                record.state = DownloadRequestState.REJECTED
+                record.completedAtEpochMillis = now
+                publishIncomingDownloadRequestsLocked()
+                return false
+            }
+            val token = InviteCrypto.newToken()
+            val tokenExpires = now + config.offerTtlMillis
+            synchronized(inviteLock) {
+                pruneInvitesLocked(now)
+                invites[token] = Invite(record.request.fileId, record.request.requesterAddress, tokenExpires)
+            }
+            record.state = DownloadRequestState.APPROVED
+            record.inviteToken = token
+            record.tokenExpiresAtEpochMillis = tokenExpires
+            record.completedAtEpochMillis = now
+            publishIncomingDownloadRequestsLocked()
+            return true
+        }
+    }
+
+    /** Source user pressed "拒绝": the requester polling this request sees rejected. */
+    fun rejectDownloadRequest(requestId: String): Boolean {
+        val now = clock()
+        synchronized(downloadRequestLock) {
+            val record = downloadRequests[requestId] ?: return false
+            if (record.state != DownloadRequestState.WAITING_FOR_USER) return false
+            record.state = DownloadRequestState.REJECTED
+            record.completedAtEpochMillis = now
+            publishIncomingDownloadRequestsLocked()
+            return true
+        }
+    }
+
+    /** Poll response for the requester; only the original requester address may read it. */
+    internal fun downloadRequestStatus(requestId: String, remoteAddress: String): DownloadRequestStatusDto {
+        val now = clock()
+        synchronized(downloadRequestLock) {
+            if (pruneDownloadRequestsLocked(now)) publishIncomingDownloadRequestsLocked()
+            val record = downloadRequests[requestId]
+            if (record == null || record.request.requesterAddress != remoteAddress) {
+                throw ApiException(ErrorCode.REQUEST_NOT_FOUND)
+            }
+            val status = when (record.state) {
+                DownloadRequestState.WAITING_FOR_USER -> "pending"
+                DownloadRequestState.APPROVED -> "approved"
+                DownloadRequestState.REJECTED -> "rejected"
+                DownloadRequestState.EXPIRED -> "expired"
+            }
+            val approved = record.state == DownloadRequestState.APPROVED
+            val tokenExpires = record.tokenExpiresAtEpochMillis.takeIf { approved }
+            return DownloadRequestStatusDto(
+                requestId = requestId,
+                status = status,
+                expiresAt = IsoTime.format(tokenExpires ?: record.request.expiresAtEpochMillis),
+                inviteToken = record.inviteToken.takeIf { approved },
+                tokenExpiresAt = tokenExpires?.let(IsoTime::format)
+            )
+        }
+    }
+
+    /** Sends a download application for a peer's private file. */
+    suspend fun requestPrivateDownload(deviceId: String, fileId: String): DownloadRequestCreateOutcome {
+        if (_status.value.state != ServiceState.ONLINE) {
+            return DownloadRequestCreateOutcome.Failed(ErrorCode.DEVICE_OFFLINE, UserMessages.SELF_OFFLINE)
+        }
+        val device = discovery.devices.value.firstOrNull { it.deviceId == deviceId }
+            ?: return DownloadRequestCreateOutcome.Failed(ErrorCode.DEVICE_OFFLINE, UserMessages.PEER_OFFLINE)
+        val requestId = randomId()
+        val dto = DownloadRequestDto(
+            requestId = requestId,
+            requesterDeviceId = localDevice.deviceId,
+            requesterDeviceName = localDevice.deviceName,
+            fileId = fileId
+        )
+        return try {
+            val created = httpClient.createDownloadRequest(HttpEndpoint(device.hostAddress, device.httpPort), dto)
+            if (created.status != "pending") {
+                DownloadRequestCreateOutcome.Failed(ErrorCode.INVALID_REQUEST, UserMessages.DOWNLOAD_REQUEST_SEND_FAILED)
+            } else {
+                val expires = IsoTime.parseToMillis(created.expiresAt) ?: (clock() + config.offerTtlMillis)
+                DownloadRequestCreateOutcome.Created(created.requestId, expires)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            val message = when {
+                e.errorCode == ErrorCode.INTERNAL_ERROR && e.userMessage == UserMessages.CONNECT_FAILED ->
+                    UserMessages.DOWNLOAD_REQUEST_SEND_FAILED
+                else -> e.userMessage
+            }
+            DownloadRequestCreateOutcome.Failed(e.errorCode, message)
+        } catch (e: Exception) {
+            DownloadRequestCreateOutcome.Failed(ErrorCode.INTERNAL_ERROR, UserMessages.DOWNLOAD_REQUEST_SEND_FAILED)
+        }
+    }
+
+    /** Polls the source device until the request is approved, rejected or expired. */
+    suspend fun awaitPrivateDownloadApproval(
+        deviceId: String,
+        requestId: String,
+        expiresAtEpochMillis: Long
+    ): DownloadRequestWaitOutcome {
+        val deadline = expiresAtEpochMillis + 1_500L
+        while (true) {
+            if (clock() > deadline) return DownloadRequestWaitOutcome.Expired
+            val device = discovery.devices.value.firstOrNull { it.deviceId == deviceId }
+                ?: return DownloadRequestWaitOutcome.Failed(ErrorCode.DEVICE_OFFLINE, UserMessages.PEER_OFFLINE)
+            val status = try {
+                httpClient.getDownloadRequest(HttpEndpoint(device.hostAddress, device.httpPort), requestId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                if (e.errorCode == ErrorCode.REQUEST_NOT_FOUND) return DownloadRequestWaitOutcome.Expired
+                return DownloadRequestWaitOutcome.Failed(e.errorCode, e.userMessage)
+            } catch (e: Exception) {
+                return DownloadRequestWaitOutcome.Failed(ErrorCode.INTERNAL_ERROR, UserMessages.CONNECT_FAILED)
+            }
+            when (status.status) {
+                "approved" -> {
+                    val token = status.inviteToken
+                    if (token != null && InviteCrypto.isValidToken(token)) {
+                        return DownloadRequestWaitOutcome.Approved(token)
+                    }
+                    return DownloadRequestWaitOutcome.Failed(ErrorCode.INVITE_INVALID, "对方返回的授权无效")
+                }
+                "rejected" -> return DownloadRequestWaitOutcome.Rejected
+                "expired" -> return DownloadRequestWaitOutcome.Expired
+                "pending" -> delay(config.downloadRequestPollMillis)
+                else -> return DownloadRequestWaitOutcome.Failed(ErrorCode.INTERNAL_ERROR, "对方返回的申请状态无效")
+            }
+        }
+    }
+
+    /** Receiver-initiated download: request approval, then download with the issued invite token. */
+    suspend fun downloadRemoteFileWithRequest(
+        deviceId: String,
+        fileId: String,
+        fileName: String,
+        fileSize: Long?,
+        onWaiting: () -> Unit = {}
+    ): TransferOutcome {
+        return when (val created = requestPrivateDownload(deviceId, fileId)) {
+            is DownloadRequestCreateOutcome.Failed ->
+                TransferOutcome.Failed(null, created.errorCode ?: ErrorCode.INTERNAL_ERROR, created.userMessage)
+            is DownloadRequestCreateOutcome.Created -> {
+                onWaiting()
+                when (val wait = awaitPrivateDownloadApproval(deviceId, created.requestId, created.expiresAtEpochMillis)) {
+                    is DownloadRequestWaitOutcome.Approved ->
+                        downloadRemoteFile(deviceId, fileId, fileName, fileSize, inviteToken = wait.inviteToken)
+                    DownloadRequestWaitOutcome.Rejected ->
+                        TransferOutcome.Failed(null, ErrorCode.INVALID_REQUEST, UserMessages.DOWNLOAD_REQUEST_REJECTED)
+                    DownloadRequestWaitOutcome.Expired ->
+                        TransferOutcome.Failed(null, ErrorCode.OFFER_EXPIRED, UserMessages.DOWNLOAD_REQUEST_EXPIRED)
+                    is DownloadRequestWaitOutcome.Failed ->
+                        TransferOutcome.Failed(null, wait.errorCode ?: ErrorCode.INTERNAL_ERROR, wait.userMessage)
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Downloading (Android is the receiver)
     // ---------------------------------------------------------------------------------------------
 
@@ -900,147 +1165,6 @@ class QingzhouEngine(
     }
 
     /**
-     * Receives one browser-uploaded file into the dedicated [publicUploadStore] (never the user's
-     * receive directory or the published list), commits it, then registers it as a public-channel
-     * only entry. [read] fills the supplied buffer and returns the byte count, 0 when no byte is
-     * currently available, or -1 at EOF. [declaredLength] is the HTTP Content-Length when known.
-     */
-    suspend fun acceptBrowserUpload(
-        desiredName: String,
-        declaredLength: Long?,
-        read: suspend (buffer: ByteArray) -> Int
-    ): SharedFileInfo {
-        val state = _status.value.state
-        if (state != ServiceState.ONLINE) {
-            throw if (state == ServiceState.OFFLINE) {
-                ApiException(ErrorCode.DEVICE_OFFLINE)
-            } else {
-                ApiException(ErrorCode.SERVICE_UNAVAILABLE)
-            }
-        }
-        val rawName = desiredName.trim()
-        if (rawName.isEmpty() || rawName.length > Protocol.MAX_UPLOAD_HEADER_CHARS) {
-            throw ApiException(ErrorCode.INVALID_REQUEST, "文件名无效")
-        }
-        if (declaredLength != null && declaredLength < 0L) {
-            throw ApiException(ErrorCode.INVALID_REQUEST, "请求内容无效")
-        }
-        val safeName = FileNamePolicy.sanitize(rawName)
-        val handle = BrowserUploadHandle()
-        synchronized(browserUploadsLock) { browserUploads += handle }
-        var pending: PendingReceive? = null
-        var committed = false
-        try {
-            if (handle.aborted) throw CancellationException("service stopped")
-            val created = try {
-                publicUploadStore.createPending(safeName)
-            } catch (e: DestinationUnavailableException) {
-                throw e
-            } catch (e: Exception) {
-                throw DestinationUnavailableException("cannot create pending upload payload", e)
-            }
-            pending = created
-            handle.pending = created
-            if (handle.aborted) throw CancellationException("service stopped")
-
-            val buffer = ByteArray(config.transferBufferBytes)
-            var total = 0L
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                if (handle.aborted || _status.value.state != ServiceState.ONLINE) {
-                    throw CancellationException("service stopped")
-                }
-                val count = try {
-                    read(buffer)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: IOException) {
-                    throw ApiException(ErrorCode.INVALID_REQUEST, "上传中断，文件未保存", cause = e)
-                }
-                if (count == -1) break
-                if (count == 0) continue
-                if (count < 0 || count > buffer.size) {
-                    throw ApiException(ErrorCode.INTERNAL_ERROR, "上传数据异常")
-                }
-                if (declaredLength != null && total + count > declaredLength) {
-                    throw ApiException(ErrorCode.INVALID_REQUEST, "上传内容与声明长度不一致")
-                }
-                created.write(buffer, 0, count)
-                total += count
-            }
-            if (declaredLength != null && total != declaredLength) {
-                throw ApiException(ErrorCode.INVALID_REQUEST, "上传中断，文件未保存")
-            }
-            if (handle.aborted) throw CancellationException("service stopped")
-            created.commit()
-            committed = true
-            val fileId = randomId()
-            val source = try {
-                created.committedSource(fileId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                null
-            } ?: throw ApiException(ErrorCode.INTERNAL_ERROR, "上传文件无法加入公共频道")
-            if (handle.aborted || _status.value.state != ServiceState.ONLINE) {
-                throw CancellationException("service stopped")
-            }
-            val info = SharedFileInfo(
-                fileId = fileId,
-                name = FileNamePolicy.sanitize(source.name),
-                sizeBytes = source.sizeBytes?.takeIf { it >= 0 },
-                modifiedAtEpochMillis = source.modifiedAtEpochMillis,
-                visibility = FileVisibility.PUBLIC
-            )
-            synchronized(publicUploadLock) {
-                publicUploadSources[fileId] = source
-                publicUploadSnapshotLocked()
-            }
-            return info
-        } catch (e: ApiException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: DestinationUnavailableException) {
-            if (handle.aborted) throw CancellationException("service stopped")
-            diagnostics.log("browser upload write failed: ${e.javaClass.simpleName}")
-            throw ApiException(ErrorCode.DESTINATION_UNAVAILABLE, UserMessages.DESTINATION_UNAVAILABLE, cause = e)
-        } catch (e: IOException) {
-            if (handle.aborted) throw CancellationException("service stopped")
-            throw ApiException(ErrorCode.INVALID_REQUEST, "上传中断，文件未保存", cause = e)
-        } catch (e: Throwable) {
-            diagnostics.log("browser upload failed: ${e.javaClass.simpleName}: ${e.message}")
-            throw ApiException(ErrorCode.INTERNAL_ERROR)
-        } finally {
-            if (!committed) {
-                val open = pending
-                if (open != null) {
-                    withContext(NonCancellable) {
-                        runCatching { open.abort() }
-                            .onFailure { diagnostics.log("browser upload cleanup failed: ${it.javaClass.simpleName}") }
-                    }
-                }
-            }
-            handle.pending = null
-            synchronized(browserUploadsLock) { browserUploads -= handle }
-        }
-    }
-
-    private suspend fun abortBrowserUploads() {
-        val snapshot = synchronized(browserUploadsLock) { browserUploads.toList() }
-        for (handle in snapshot) {
-            handle.aborted = true
-            val pending = handle.pending
-            if (pending != null) {
-                withContext(NonCancellable) {
-                    runCatching { pending.abort() }
-                        .onFailure { diagnostics.log("browser upload abort failed: ${it.javaClass.simpleName}") }
-                }
-            }
-        }
-    }
-
-    /**
      * Cancels an in-flight transfer started by this app. Downloads abort the HTTP stream and delete
      * their pending payload; uploads close the source stream and abort the response.
      */
@@ -1069,13 +1193,15 @@ class QingzhouEngine(
 
     /**
      * Validates a content request: online, registered file, free device pair, readable source.
-     * The source is opened only here, when a real HTTP request arrives.
+     * Public requests may resolve either a locally published public file or a browser online
+     * source (relayed through [relayHub]). Nothing is copied to disk in either case.
      */
     internal suspend fun prepareUpload(
         fileId: String,
         remoteHostAddress: String,
         publicOnly: Boolean = false,
-        inviteToken: String? = null
+        inviteToken: String? = null,
+        plainText: Boolean = false
     ): PreparedUpload {
         if (!isOnline()) {
             val state = _status.value.state
@@ -1083,14 +1209,44 @@ class QingzhouEngine(
                 ApiException(ErrorCode.SERVICE_UNAVAILABLE)
         }
         var encryptToken: String? = null
-        val source = if (publicOnly) {
-            // Public channel: published public files and browser uploads, plaintext, no invitation.
+        var source: FileContentSource? = null
+        var relay: RelayContentStream? = null
+        if (publicOnly) {
+            // Public channel: published public files or a browser online source, plaintext.
             val published = synchronized(publishedLock) {
                 val entry = sources[fileId]
                 if (entry != null && entry.visibility == FileVisibility.PUBLIC) entry.source else null
             }
-            val found = published ?: synchronized(publicUploadLock) { publicUploadSources[fileId] }
-            found ?: throw ApiException(ErrorCode.FILE_NOT_FOUND)
+            if (published != null) {
+                source = published
+            } else {
+                val transferId = randomId()
+                if (!acquirePair(remoteHostAddress, transferId)) {
+                    throw ApiException(ErrorCode.TRANSFER_IN_PROGRESS, "对方正在传输其他文件，请稍后再试")
+                }
+                val opened = try {
+                    relayHub.openStream(fileId)
+                } catch (e: Throwable) {
+                    releasePair(remoteHostAddress, transferId)
+                    throw e
+                }
+                val device = discovery.devices.value.firstOrNull { it.hostAddress == remoteHostAddress }
+                val name = FileNamePolicy.sanitize(opened.relayName)
+                val length = opened.lengthBytes.takeIf { it >= 0 }
+                val control = board.begin(
+                    transferId = transferId,
+                    direction = TransferDirection.SEND,
+                    fileName = name,
+                    peerDeviceId = device?.deviceId,
+                    peerDeviceName = device?.deviceName ?: "局域网设备",
+                    totalBytes = length
+                )
+                val handle = ActiveHandle(transferId, control, remoteHostAddress, TransferDirection.SEND)
+                handle.job = currentCoroutineContext()[Job]
+                handle.abortAction = { runCatching { opened.close() } }
+                registerHandle(handle)
+                return PreparedUpload(handle, opened, length, name)
+            }
         } else if (inviteToken != null) {
             // Invitation download: token must exist for this file, target the requesting address and
             // not be expired. Payload is encrypted with the token-derived AES-CTR stream.
@@ -1102,24 +1258,26 @@ class QingzhouEngine(
                     invite.targetAddress == remoteHostAddress && invite.expiresAtEpochMillis >= now
             }
             if (!valid) throw ApiException(ErrorCode.INVITE_INVALID)
-            val published = synchronized(publishedLock) { sources[fileId]?.source }
+            source = synchronized(publishedLock) { sources[fileId]?.source }
                 ?: throw ApiException(ErrorCode.FILE_NOT_FOUND)
-            encryptToken = inviteToken
-            published
+            // Browser downloads cannot decrypt the app-to-app AES-CTR stream; with a valid invite
+            // token a browser may request plaintext (?plain=1) while app clients keep encryption.
+            encryptToken = inviteToken.takeUnless { plainText }
         } else {
             // Non-public endpoint without an invitation: only public files may be fetched (for
             // device-detail downloads); private files require an invitation token.
             val entry = synchronized(publishedLock) { sources[fileId] }
                 ?: throw ApiException(ErrorCode.FILE_NOT_FOUND)
             if (entry.visibility != FileVisibility.PUBLIC) throw ApiException(ErrorCode.INVITE_INVALID)
-            entry.source
+            source = entry.source
         }
         val transferId = randomId()
         if (!acquirePair(remoteHostAddress, transferId)) {
             throw ApiException(ErrorCode.TRANSFER_IN_PROGRESS, "对方正在传输其他文件，请稍后再试")
         }
+        val resolvedSource = requireNotNull(source)
         val stream: ContentStream = try {
-            val opened = source.open()
+            val opened = resolvedSource.open()
             val tokenForEncryption = encryptToken
             if (tokenForEncryption != null) InviteCrypto.encryptingStream(opened, tokenForEncryption, fileId) else opened
         } catch (e: CancellationException) {
@@ -1133,7 +1291,7 @@ class QingzhouEngine(
             throw ApiException(ErrorCode.SOURCE_UNREADABLE, UserMessages.SOURCE_UNAVAILABLE, cause = e)
         }
         val device = discovery.devices.value.firstOrNull { it.hostAddress == remoteHostAddress }
-        val name = FileNamePolicy.sanitize(source.name)
+        val name = FileNamePolicy.sanitize(resolvedSource.name)
         val length = stream.lengthBytes?.takeIf { it >= 0 }
         val control = board.begin(
             transferId = transferId,
@@ -1141,7 +1299,7 @@ class QingzhouEngine(
             fileName = name,
             peerDeviceId = device?.deviceId,
             peerDeviceName = device?.deviceName ?: "局域网设备",
-            totalBytes = length ?: source.sizeBytes?.takeIf { it >= 0 }
+            totalBytes = length ?: resolvedSource.sizeBytes?.takeIf { it >= 0 }
         )
         val handle = ActiveHandle(transferId, control, remoteHostAddress, TransferDirection.SEND)
         handle.job = currentCoroutineContext()[Job]
@@ -1151,18 +1309,25 @@ class QingzhouEngine(
     }
 
     /**
-     * Saves a browser-uploaded public file into the normal receive directory as a downloadable
-     * copy. The public-only source remains available on the public channel.
+     * Saves a browser online-source file into the normal receive directory as the user's own copy.
+     * The relayed bytes are read on demand from the uploader's browser; no host-side source copy
+     * exists. The public-channel entry stays available while its browser page remains open.
      */
-    suspend fun downloadPublicUploadToReceive(fileId: String): TransferOutcome {
+    suspend fun downloadRelayFileToReceive(fileId: String): TransferOutcome {
         if (!isOnline()) {
             return TransferOutcome.Failed(null, ErrorCode.DEVICE_OFFLINE, UserMessages.SELF_OFFLINE)
         }
-        val source = synchronized(publicUploadLock) { publicUploadSources[fileId] }
-            ?: return TransferOutcome.Failed(null, ErrorCode.FILE_NOT_FOUND, "文件不存在或已失效")
-        val pending = try {
-            receiveStore.createPending(source.name)
+        val relay = try {
+            relayHub.openStream(fileId)
+        } catch (e: ApiException) {
+            return TransferOutcome.Failed(null, e.errorCode, e.userMessage)
         } catch (e: Exception) {
+            return TransferOutcome.Failed(null, ErrorCode.SOURCE_READ_FAILED, UserMessages.CONNECT_FAILED)
+        }
+        val pending = try {
+            receiveStore.createPending(FileNamePolicy.sanitize(relay.relayName))
+        } catch (e: Exception) {
+            relay.close()
             return TransferOutcome.Failed(null, ErrorCode.DESTINATION_UNAVAILABLE, UserMessages.DESTINATION_UNAVAILABLE)
         }
         var committed = false
@@ -1170,9 +1335,8 @@ class QingzhouEngine(
             val buffer = ByteArray(config.transferBufferBytes)
             var total = 0L
             withContext(Dispatchers.IO) {
-                val stream = source.open()
                 try {
-                    val input = stream.input
+                    val input = relay.input
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val read = input.read(buffer)
@@ -1182,7 +1346,7 @@ class QingzhouEngine(
                         total += read
                     }
                 } finally {
-                    runCatching { stream.close() }
+                    runCatching { relay.close() }
                 }
             }
             val savedName = pending.commit()
@@ -1190,12 +1354,8 @@ class QingzhouEngine(
             return TransferOutcome.Completed(randomId(), savedName, total)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: ContentUnavailableException) {
-            return TransferOutcome.Failed(null, ErrorCode.SOURCE_UNREADABLE, UserMessages.SOURCE_UNAVAILABLE)
-        } catch (e: DestinationUnavailableException) {
-            return TransferOutcome.Failed(null, ErrorCode.DESTINATION_UNAVAILABLE, UserMessages.DESTINATION_UNAVAILABLE)
         } catch (e: Exception) {
-            return TransferOutcome.Failed(null, ErrorCode.INTERNAL_ERROR, UserMessages.TRANSFER_FAILED)
+            return TransferOutcome.Failed(null, ErrorCode.SOURCE_READ_FAILED, ErrorCode.SOURCE_READ_FAILED.userMessage)
         } finally {
             if (!committed) {
                 withContext(NonCancellable) {

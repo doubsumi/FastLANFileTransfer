@@ -3,6 +3,7 @@ using Qingzhou.Windows.Application;
 using Qingzhou.Windows.Infrastructure.Networking;
 using Qingzhou.Windows.Infrastructure.Transfers;
 using Qingzhou.Windows.Presentation.Wpf.Settings;
+using System.IO;
 using System.Windows;
 
 namespace Qingzhou.Windows.Presentation.Wpf;
@@ -31,7 +32,18 @@ public partial class App : System.Windows.Application
         session = new SessionState();
         discovery = new UdpDiscoveryService(45871);
         new WindowsFileStore().CleanupOrphanedParts();
-        new WindowsPublicUploadStore().Clear();
+        // Upgrade migration: old versions saved browser uploads under this directory. New versions
+        // keep browser online sources only in memory and relay them, so delete any leftovers once.
+        try
+        {
+            var legacyPublicUploads = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Qingzhou", "public-uploads");
+            if (Directory.Exists(legacyPublicUploads)) Directory.Delete(legacyPublicUploads, true);
+        }
+        catch
+        {
+            // Best-effort cleanup of legacy temporary uploads.
+        }
         httpHost = new LocalHttpHost(45871, session, discovery.DeviceId, Environment.MachineName);
         await httpHost.StartAsync(CancellationToken.None);
         await discovery.StartAsync(CancellationToken.None);
@@ -105,9 +117,6 @@ public partial class App : System.Windows.Application
         singleInstance?.Dispose();
         if (discovery is not null) await discovery.DisposeAsync();
         if (httpHost is not null) await httpHost.DisposeAsync();
-        // Only the owning instance may clear the shared public-upload folder; a forwarded
-        // second instance exits without touching it.
-        if (session is not null) new WindowsPublicUploadStore().Clear();
         base.OnExit(e);
     }
 }

@@ -57,7 +57,8 @@ data class RemoteFileInfo(
     val fileId: String,
     val name: String,
     val sizeBytes: Long?,
-    val modifiedAtEpochMillis: Long? = null
+    val modifiedAtEpochMillis: Long? = null,
+    val visibility: FileVisibility = FileVisibility.PUBLIC
 )
 
 /** An offer that has been accepted as metadata and is waiting for the local user to decide. */
@@ -74,6 +75,31 @@ data class IncomingOffer(
     val receivedAtEpochMillis: Long,
     val inviteToken: String
 )
+
+/** A peer's request to download one private file; the source device user must approve it. */
+data class IncomingDownloadRequest(
+    val requestId: String,
+    val requesterDeviceId: String,
+    val requesterDeviceName: String,
+    val fileId: String,
+    val fileName: String,
+    val fileSize: Long?,
+    val requesterAddress: String,
+    val expiresAtEpochMillis: Long,
+    val receivedAtEpochMillis: Long
+)
+
+sealed interface DownloadRequestCreateOutcome {
+    data class Created(val requestId: String, val expiresAtEpochMillis: Long) : DownloadRequestCreateOutcome
+    data class Failed(val errorCode: ErrorCode?, val userMessage: String) : DownloadRequestCreateOutcome
+}
+
+sealed interface DownloadRequestWaitOutcome {
+    data class Approved(val inviteToken: String) : DownloadRequestWaitOutcome
+    data object Rejected : DownloadRequestWaitOutcome
+    data object Expired : DownloadRequestWaitOutcome
+    data class Failed(val errorCode: ErrorCode?, val userMessage: String) : DownloadRequestWaitOutcome
+}
 
 enum class OutgoingOfferStatus { SENDING, WAITING_FOR_RECEIVER, EXPIRED, FAILED }
 

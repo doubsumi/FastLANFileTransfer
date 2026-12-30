@@ -8,6 +8,9 @@ import com.fastlan.qingzhou.backend.net.LanAddresses
 import com.fastlan.qingzhou.backend.net.RemoteAccessPolicy
 import com.fastlan.qingzhou.backend.protocol.ApiException
 import com.fastlan.qingzhou.backend.protocol.DeviceInfoDto
+import com.fastlan.qingzhou.backend.protocol.DownloadRequestCreatedDto
+import com.fastlan.qingzhou.backend.protocol.DownloadRequestDto
+import com.fastlan.qingzhou.backend.protocol.DownloadRequestStatusDto
 import com.fastlan.qingzhou.backend.protocol.ErrorCode
 import com.fastlan.qingzhou.backend.protocol.FileListDto
 import com.fastlan.qingzhou.backend.protocol.IsoTime
@@ -15,7 +18,8 @@ import com.fastlan.qingzhou.backend.protocol.OfferAcceptedDto
 import com.fastlan.qingzhou.backend.protocol.Protocol
 import com.fastlan.qingzhou.backend.protocol.ProtocolJson
 import com.fastlan.qingzhou.backend.protocol.PublishedFileDto
-import com.fastlan.qingzhou.backend.protocol.PublishedFileEnvelopeDto
+import com.fastlan.qingzhou.backend.protocol.WebDeviceDto
+import com.fastlan.qingzhou.backend.protocol.WebDeviceListDto
 import com.fastlan.qingzhou.backend.protocol.WebPublicFileDto
 import com.fastlan.qingzhou.backend.protocol.WebPublicFileListDto
 import com.fastlan.qingzhou.backend.session.QingzhouEngine
@@ -36,23 +40,32 @@ import io.ktor.server.request.contentType
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
+import io.ktor.server.routing.options
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.pingPeriod
+import io.ktor.server.websocket.timeout
+import io.ktor.server.websocket.webSocket
 import io.ktor.utils.io.cancel
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
+import io.ktor.websocket.CloseReason
+import io.ktor.websocket.close
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
-import java.net.URLDecoder
+import java.net.URI
 import java.net.URLEncoder
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Ktor Server CIO implementation of the `/api/v1` endpoints plus the shared browser page.
@@ -95,8 +108,38 @@ internal class LocalHttpServer(
     }
 
     private fun Application.installRoutes() {
+        install(WebSockets) {
+            pingPeriod = 10.seconds
+            timeout = 30.seconds
+            maxFrameSize = 256L * 1024
+            masking = false
+        }
         routing {
             route(Protocol.API_PREFIX) {
+                webSocket(Protocol.RELAY_PATH) {
+                    val call = this.call
+                    val remote = call.remoteInet4
+                    if (remote == null || !accessPolicy.isAllowed(remote)) {
+                        runCatching { close(CloseReason(4003, "LAN_ACCESS_DENIED")) }
+                        return@webSocket
+                    }
+                    if (!rateLimiter.allow(remote.hostAddress ?: "")) {
+                        runCatching { close(CloseReason(4004, "RATE_LIMITED")) }
+                        return@webSocket
+                    }
+                    val originHeader = call.request.headers[HttpHeaders.Origin]
+                    if (!originHeader.isNullOrBlank()) {
+                        val originAuthority = runCatching { URI(originHeader).authority }.getOrNull()
+                        val hostAuthority = call.request.headers[HttpHeaders.Host]
+                        if (originAuthority == null || hostAuthority == null ||
+                            !originAuthority.equals(hostAuthority, ignoreCase = true)
+                        ) {
+                            runCatching { close(CloseReason(4003, "ORIGIN_DENIED")) }
+                            return@webSocket
+                        }
+                    }
+                    backend.relayHub.handleSession(this, remote.hostAddress ?: "")
+                }
                 get("/device") {
                     call.apiCall {
                         requireOnline()
@@ -107,9 +150,10 @@ internal class LocalHttpServer(
                 get("/files") {
                     call.apiCall {
                         requireOnline()
-                        // Public device-detail listing only: non-public files never appear here and
-                        // are only exposed to an invited receiver through the offer flow.
-                        respondJson(encodeFileList(backend.publishedFiles.value.filter { it.visibility == FileVisibility.PUBLIC }))
+                        // Device detail listing: private files are visible (marked visibility=private),
+                        // but their content still requires the source device's approval and an invite token.
+                        call.allowCors()
+                        respondJson(encodeFileList(backend.publishedFiles.value))
                     }
                 }
                 get("/public/files") {
@@ -127,6 +171,12 @@ internal class LocalHttpServer(
                         respondJson(encodeWebFileList())
                     }
                 }
+                get("/web/devices") {
+                    call.apiCall {
+                        requireOnline()
+                        respondJson(encodeWebDeviceList())
+                    }
+                }
                 get("/files/{fileId}/content") {
                     handleContentRequest(call, publicOnly = false)
                 }
@@ -135,39 +185,53 @@ internal class LocalHttpServer(
                 }
                 post("/public/files") {
                     call.apiCall {
+                        throw ApiException(ErrorCode.BROWSER_UPLOAD_DEPRECATED)
+                    }
+                }
+                options("/download-requests") {
+                    call.allowCors()
+                    call.respond(HttpStatusCode.NoContent)
+                }
+                options("/download-requests/{requestId}") {
+                    call.allowCors()
+                    call.respond(HttpStatusCode.NoContent)
+                }
+                post("/download-requests") {
+                    call.apiCall {
                         requireOnline()
-                        val mediaType = request.contentType().withoutParameters()
-                        if (mediaType != ContentType.Application.OctetStream) {
-                            throw ApiException(ErrorCode.UNSUPPORTED_MEDIA, "仅支持以原始文件流上传")
+                        call.allowCors()
+                        val type = request.contentType()
+                        if (type.withoutParameters() != ContentType.Application.Json) {
+                            throw ApiException(ErrorCode.UNSUPPORTED_MEDIA)
                         }
-                        val rawNameHeader = request.headers[Protocol.HEADER_FILE_NAME]
-                            ?: throw ApiException(ErrorCode.INVALID_REQUEST, "缺少文件名")
-                        if (rawNameHeader.isEmpty() || rawNameHeader.length > Protocol.MAX_UPLOAD_HEADER_CHARS) {
-                            throw ApiException(ErrorCode.INVALID_REQUEST, "文件名无效")
+                        val text = readBodyLimited(Protocol.MAX_OFFER_BODY_BYTES)
+                        val declaredVersion = ProtocolJson.readOptionalProtocolVersion(text)
+                        if (declaredVersion != null && declaredVersion != Protocol.VERSION) {
+                            throw ApiException(ErrorCode.UNSUPPORTED_PROTOCOL)
                         }
-                        val fileName = decodeUploadFileName(rawNameHeader)
-                            ?: throw ApiException(ErrorCode.INVALID_REQUEST, "文件名无效")
-                        val declaredLength = request.headers[HttpHeaders.ContentLength]?.let { raw ->
-                            raw.toLongOrNull() ?: throw ApiException(ErrorCode.INVALID_REQUEST, "请求内容无效")
+                        val dto = try {
+                            ProtocolJson.json.decodeFromString(DownloadRequestDto.serializer(), text)
+                        } catch (_: Exception) {
+                            throw ApiException(ErrorCode.INVALID_REQUEST, "下载申请内容无效")
                         }
-                        if (declaredLength != null && declaredLength < 0) {
-                            throw ApiException(ErrorCode.INVALID_REQUEST, "请求内容无效")
+                        val remote = remoteInet4 ?: throw ApiException(ErrorCode.LAN_ACCESS_DENIED)
+                        val created = backend.registerIncomingDownloadRequest(dto, remote.hostAddress ?: "")
+                        val json = ProtocolJson.json.encodeToString(DownloadRequestCreatedDto.serializer(), created)
+                        respondJson(json)
+                    }
+                }
+                get("/download-requests/{requestId}") {
+                    call.apiCall {
+                        requireOnline()
+                        call.allowCors()
+                        val requestId = call.parameters["requestId"].orEmpty()
+                        if (requestId.isBlank() || requestId.length > Protocol.MAX_ID_LENGTH) {
+                            throw ApiException(ErrorCode.REQUEST_NOT_FOUND)
                         }
-                        val channel = receiveChannel()
-                        val saved = backend.acceptBrowserUpload(fileName, declaredLength) { buffer ->
-                            channel.readAvailable(buffer, 0, buffer.size)
-                        }
-                        val dto = PublishedFileDto(
-                            fileId = saved.fileId,
-                            name = saved.name,
-                            size = saved.sizeBytes,
-                            modifiedAt = saved.modifiedAtEpochMillis?.let(IsoTime::format)
-                        )
-                        val json = ProtocolJson.json.encodeToString(
-                            PublishedFileEnvelopeDto.serializer(),
-                            PublishedFileEnvelopeDto(dto)
-                        )
-                        respondJson(json, HttpStatusCode.Created)
+                        val remote = remoteInet4 ?: throw ApiException(ErrorCode.LAN_ACCESS_DENIED)
+                        val status = backend.downloadRequestStatus(requestId, remote.hostAddress ?: "")
+                        val json = ProtocolJson.json.encodeToString(DownloadRequestStatusDto.serializer(), status)
+                        respondJson(json)
                     }
                 }
                 post("/offers") {
@@ -234,7 +298,8 @@ internal class LocalHttpServer(
                 deviceName = localDevice.deviceName,
                 platform = localDevice.platform.wire,
                 local = true,
-                downloadUrl = "${Protocol.API_PREFIX}/public/files/${file.fileId}/content"
+                downloadUrl = "${Protocol.API_PREFIX}/public/files/${file.fileId}/content",
+                onlineSource = backend.isRelayFile(file.fileId)
             )
         }
         val peers = backend.nearbyDevices.value.sortedWith(
@@ -269,13 +334,42 @@ internal class LocalHttpServer(
         return ProtocolJson.json.encodeToString(WebPublicFileListDto.serializer(), WebPublicFileListDto(items))
     }
 
+    private suspend fun encodeWebDeviceList(): String {
+        val local = backend.localDevice
+        val devices = ArrayList<WebDeviceDto>()
+        devices += WebDeviceDto(
+            deviceId = local.deviceId,
+            deviceName = local.deviceName,
+            platform = local.platform.wire,
+            local = true,
+            baseUrl = ""
+        )
+        backend.nearbyDevices.value.sortedWith(compareBy({ it.deviceName.lowercase() }, { it.deviceId })).forEach { device ->
+            devices += WebDeviceDto(
+                deviceId = device.deviceId,
+                deviceName = device.deviceName,
+                platform = device.platform.wire,
+                local = false,
+                baseUrl = "http://${device.hostAddress}:${device.httpPort}"
+            )
+        }
+        return ProtocolJson.json.encodeToString(WebDeviceListDto.serializer(), WebDeviceListDto(devices))
+    }
+
+    private fun ApplicationCall.allowCors() {
+        response.header("Access-Control-Allow-Origin", "*")
+        response.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        response.header("Access-Control-Allow-Headers", "Content-Type, X-Qingzhou-Invite")
+    }
+
     private fun encodeFileList(files: List<SharedFileInfo>): String {
         val dtos = files.map { info ->
             PublishedFileDto(
                 fileId = info.fileId,
                 name = info.name,
                 size = info.sizeBytes,
-                modifiedAt = info.modifiedAtEpochMillis?.let(IsoTime::format)
+                modifiedAt = info.modifiedAtEpochMillis?.let(IsoTime::format),
+                visibility = info.visibility.wire
             )
         }
         return ProtocolJson.json.encodeToString(FileListDto.serializer(), FileListDto(dtos))
@@ -298,9 +392,17 @@ internal class LocalHttpServer(
             return
         }
         val fileId = call.parameters["fileId"].orEmpty()
-        val inviteToken = if (publicOnly) null else call.request.headers[Protocol.HEADER_INVITE]
+        val inviteToken = if (publicOnly) null else
+            (call.request.headers[Protocol.HEADER_INVITE] ?: call.request.queryParameters["invite"])
+        val plainText = !publicOnly && call.request.queryParameters["plain"] == "1"
         val upload: PreparedUpload = try {
-            backend.prepareUpload(fileId, remote.hostAddress ?: "", publicOnly = publicOnly, inviteToken = inviteToken)
+            backend.prepareUpload(
+                fileId,
+                remote.hostAddress ?: "",
+                publicOnly = publicOnly,
+                inviteToken = inviteToken,
+                plainText = plainText
+            )
         } catch (e: ApiException) {
             call.respondApiError(e)
             return
@@ -314,7 +416,7 @@ internal class LocalHttpServer(
 
         call.response.header(HttpHeaders.ContentEncoding, "identity")
         call.response.header(HttpHeaders.CacheControl, "no-store")
-        if (publicOnly) {
+        if (publicOnly || plainText) {
             call.response.header(HttpHeaders.ContentDisposition, contentDisposition(upload.fileName))
         }
         try {
@@ -345,19 +447,6 @@ internal class LocalHttpServer(
             // The body channel was already failed above; rethrowing lets Ktor tear the call down.
             throw e
         }
-    }
-
-    private fun decodeUploadFileName(headerValue: String): String? {
-        val decoded = try {
-            // Percent-encoded UTF-8 (encodeURIComponent on the page). Keep literal '+' intact.
-            URLDecoder.decode(headerValue.replace("+", "%2B"), Charsets.UTF_8.name())
-        } catch (_: IllegalArgumentException) {
-            return null
-        }
-        val trimmed = decoded.trim()
-        if (trimmed.isEmpty() || trimmed.length > Protocol.MAX_UPLOAD_HEADER_CHARS) return null
-        if (trimmed.any { it.code < 0x20 || it.code == 0x7F }) return null
-        return trimmed
     }
 
     private fun contentDisposition(fileName: String): String {

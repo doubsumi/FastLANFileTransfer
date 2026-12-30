@@ -24,25 +24,27 @@
   var uploadPanel = document.getElementById("uploadPanel");
   var uploadTitleEl = document.getElementById("uploadTitle");
   var uploadMetaEl = document.getElementById("uploadMeta");
-  var uploadProgressTrack = document.getElementById("uploadProgressTrack");
-  var uploadProgressFill = document.getElementById("uploadProgressFill");
   var uploadCancelBtn = document.getElementById("uploadCancelBtn");
+
+  var deviceListEl = document.getElementById("deviceList");
+  var deviceCountEl = document.getElementById("deviceCount");
+  var deviceModal = document.getElementById("deviceModal");
+  var deviceModalScrim = document.getElementById("deviceModalScrim");
+  var deviceModalClose = document.getElementById("deviceModalClose");
+  var deviceModalTitle = document.getElementById("deviceModalTitle");
+  var deviceModalMeta = document.getElementById("deviceModalMeta");
+  var deviceModalState = document.getElementById("deviceModalState");
+  var deviceModalStateTitle = document.getElementById("deviceModalStateTitle");
+  var deviceModalStateText = document.getElementById("deviceModalStateText");
+  var deviceFileList = document.getElementById("deviceFileList");
 
   var targetFileId = new URLSearchParams(window.location.search).get("fileId");
   var toastTimer = null;
   var loading = false;
-
-  // Upload queue state (sequential uploads, raw binary stream per file)
-  var uploadActive = false;
-  var uploadCancelled = false;
-  var uploadQueue = [];
-  var uploadTotal = 0;
-  var uploadIndex = 0;
-  var uploadSuccessCount = 0;
-  var uploadFailureCount = 0;
-  var uploadLastError = "";
-  var uploadLastUploadedId = null;
-  var activeXhr = null;
+  var hostDeviceName = "局域网设备";
+  var activeDevice = null;
+  var requesterId = "web-" + (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2));
+  var devRefreshTimer = null;
 
   function encodePath(id) {
     return encodeURIComponent(id);
@@ -124,7 +126,7 @@
 
   function finishLoading() {
     loading = false;
-    refreshBtn.disabled = uploadActive;
+    refreshBtn.disabled = false;
   }
 
   function clearChildren(node) {
@@ -165,6 +167,15 @@
       var owner = document.createElement("span");
       owner.textContent = file.deviceName;
       meta.appendChild(owner);
+    }
+    if (file.onlineSource) {
+      var onlineSep = document.createElement("span");
+      onlineSep.className = "sep";
+      onlineSep.textContent = "·";
+      meta.appendChild(onlineSep);
+      var onlineLabel = document.createElement("span");
+      onlineLabel.textContent = "浏览器在线源";
+      meta.appendChild(onlineLabel);
     }
     var modified = formatDate(file.modifiedAt);
     if (modified) {
@@ -276,6 +287,267 @@
     });
   }
 
+  function newRequestId() {
+    if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();
+    return String(Date.now()) + "-" + Math.random().toString(16).slice(2) + "-" + Math.random().toString(16).slice(2);
+  }
+
+  function devicePlatformLabel(platform) {
+    return platform === "windows" ? "Windows 电脑" : platform === "android" ? "Android 设备" : "局域网设备";
+  }
+
+  function renderDevices(devices) {
+    if (!deviceListEl) return;
+    clearChildren(deviceListEl);
+    if (!devices || !devices.length) {
+      var empty = document.createElement("p");
+      empty.className = "section-hint";
+      empty.textContent = "暂未发现其他在线设备。";
+      deviceListEl.appendChild(empty);
+      if (deviceCountEl) deviceCountEl.hidden = true;
+      return;
+    }
+    devices.forEach(function (device) {
+      var card = document.createElement("button");
+      card.type = "button";
+      card.className = "device-card-mini";
+      var icon = document.createElement("span");
+      icon.className = "device-card-icon";
+      icon.textContent = device.platform === "windows" ? "PC" : "APP";
+      var copy = document.createElement("span");
+      copy.className = "device-card-copy";
+      var name = document.createElement("h3");
+      name.className = "device-card-name";
+      name.textContent = device.deviceName || "设备";
+      var meta = document.createElement("p");
+      meta.className = "device-card-meta";
+      meta.textContent = devicePlatformLabel(device.platform) + (device.local ? " · 本机" : " · 附近在线") + " · 点击查看";
+      copy.appendChild(name);
+      copy.appendChild(meta);
+      card.appendChild(icon);
+      card.appendChild(copy);
+      card.addEventListener("click", function () { openDeviceModal(device); });
+      deviceListEl.appendChild(card);
+    });
+    if (deviceCountEl) {
+      deviceCountEl.textContent = String(devices.length);
+      deviceCountEl.hidden = false;
+    }
+  }
+
+  function refreshDevices() {
+    if (!window.fetch) return Promise.resolve();
+    return fetchJson("/api/v1/web/devices").then(function (envelope) {
+      renderDevices(Array.isArray(envelope.devices) ? envelope.devices : []);
+    }).catch(function () { /* keep the last device list when the host is briefly busy */ });
+  }
+
+  function renderDeviceModalState(title, text) {
+    if (!deviceModalState) return;
+    deviceModalState.hidden = false;
+    if (deviceFileList) deviceFileList.hidden = true;
+    if (deviceModalStateTitle) deviceModalStateTitle.textContent = title;
+    if (deviceModalStateText) deviceModalStateText.textContent = text || "";
+  }
+
+  function closeDeviceModal() {
+    if (!deviceModal) return;
+    deviceModal.hidden = true;
+    activeDevice = null;
+    if (deviceFileList) clearChildren(deviceFileList);
+  }
+
+  function openDeviceModal(device) {
+    if (!deviceModal) return;
+    activeDevice = device;
+    if (deviceModalTitle) deviceModalTitle.textContent = device.deviceName || "设备";
+    if (deviceModalMeta) {
+      deviceModalMeta.textContent = devicePlatformLabel(device.platform) + (device.local ? " · 本机设备" : " · 附近在线设备");
+    }
+    deviceModal.hidden = false;
+    renderDeviceModalState("正在获取文件列表…", "请稍候");
+    fetchJson((device.baseUrl || "") + "/api/v1/files").then(function (envelope) {
+      if (!activeDevice || activeDevice.deviceId !== device.deviceId) return;
+      renderDeviceFiles(device, Array.isArray(envelope.files) ? envelope.files : []);
+    }).catch(function (error) {
+      if (!activeDevice || activeDevice.deviceId !== device.deviceId) return;
+      renderDeviceModalState("无法获取文件列表", error && error.message ? error.message : "请确认对方设备仍在线");
+    });
+  }
+
+  function renderDeviceFiles(device, files) {
+    if (!deviceFileList) return;
+    clearChildren(deviceFileList);
+    if (!files.length) {
+      renderDeviceModalState("对方暂未发布文件", "对方添加文件后，刷新即可查看。");
+      return;
+    }
+    if (deviceModalState) deviceModalState.hidden = true;
+    deviceFileList.hidden = false;
+    files.forEach(function (file, index) {
+      var isPrivate = file.visibility === "private";
+      var ext = extensionOf(file.name);
+      var kind = kindOf(ext);
+      var card = document.createElement("article");
+      card.className = "file-card";
+
+      var badge = document.createElement("div");
+      badge.className = "file-badge";
+      badge.dataset.kind = kind;
+      badge.setAttribute("aria-hidden", "true");
+      badge.textContent = ext;
+
+      var info = document.createElement("div");
+      info.className = "file-info";
+      var name = document.createElement("h3");
+      name.className = "file-name";
+      name.textContent = file.name;
+      var meta = document.createElement("p");
+      meta.className = "file-meta";
+      var size = document.createElement("span");
+      size.textContent = formatSize(file.size);
+      meta.appendChild(size);
+      if (isPrivate) {
+        var sep = document.createElement("span");
+        sep.className = "sep";
+        sep.textContent = "·";
+        meta.appendChild(sep);
+        var lock = document.createElement("span");
+        lock.textContent = "私有 · 需对方同意";
+        meta.appendChild(lock);
+      }
+      var modified = formatDate(file.modifiedAt);
+      if (modified) {
+        var dateSep = document.createElement("span");
+        dateSep.className = "sep";
+        dateSep.textContent = "·";
+        meta.appendChild(dateSep);
+        var date = document.createElement("span");
+        date.textContent = modified;
+        meta.appendChild(date);
+      }
+      info.appendChild(name);
+      info.appendChild(meta);
+
+      if (isPrivate) {
+        var requestBtn = document.createElement("button");
+        requestBtn.type = "button";
+        requestBtn.className = "file-download file-request";
+        requestBtn.textContent = "申请下载";
+        requestBtn.addEventListener("click", function () {
+          requestPrivateDownload(device, file, requestBtn);
+        });
+        card.appendChild(badge);
+        card.appendChild(info);
+        card.appendChild(requestBtn);
+      } else {
+        var link = document.createElement("a");
+        link.className = "file-download";
+        link.href = (device.baseUrl || "") + "/api/v1/public/files/" + encodePath(file.fileId) + "/content";
+        link.setAttribute("download", "");
+        link.setAttribute("role", "button");
+        link.setAttribute("aria-label", "下载 " + file.name);
+        link.innerHTML =
+          '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+          '<path d="M12 4v10"></path><path d="M8 10.5l4 4 4-4"></path><path d="M5 19.5h14"></path></svg><span>下载</span>';
+        card.appendChild(badge);
+        card.appendChild(info);
+        card.appendChild(link);
+      }
+      card.style.animationDelay = Math.min(index, 8) * 28 + "ms";
+      deviceFileList.appendChild(card);
+    });
+  }
+
+  function resetRequestButton(button, text) {
+    if (!button) return;
+    button.disabled = false;
+    button.dataset.busy = "0";
+    button.textContent = text;
+  }
+
+  function triggerBrowserDownload(url, name) {
+    var anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = name || "";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  }
+
+  function pollPrivateDownload(device, file, button, requestId, attempts) {
+    fetch((device.baseUrl || "") + "/api/v1/download-requests/" + encodePath(requestId), { cache: "no-store" })
+      .then(function (response) {
+        if (response.status === 404) return { status: "expired" };
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (payload) {
+            throw new Error((payload && payload.error && payload.error.message) || "下载申请状态查询失败");
+          });
+        }
+        return response.json();
+      })
+      .then(function (status) {
+        if (status.status === "approved" && status.inviteToken) {
+          resetRequestButton(button, "申请下载");
+          showToast("对方已同意，开始下载「" + file.name + "」");
+          triggerBrowserDownload(
+            (device.baseUrl || "") + "/api/v1/files/" + encodePath(file.fileId) + "/content?invite=" +
+              encodeURIComponent(status.inviteToken) + "&plain=1",
+            file.name
+          );
+          return;
+        }
+        if (status.status === "rejected") {
+          resetRequestButton(button, "申请下载");
+          showToast("对方拒绝了「" + file.name + "」的下载申请");
+          return;
+        }
+        if (status.status === "expired" || attempts >= 80) {
+          resetRequestButton(button, "申请下载");
+          showToast("下载申请已过期，对方未响应");
+          return;
+        }
+        window.setTimeout(function () {
+          pollPrivateDownload(device, file, button, requestId, attempts + 1);
+        }, 1000);
+      })
+      .catch(function (error) {
+        resetRequestButton(button, "申请下载");
+        showToast(error && error.message ? error.message : "下载申请状态查询失败，请重试");
+      });
+  }
+
+  function requestPrivateDownload(device, file, button) {
+    if (!button || button.dataset.busy === "1") return;
+    button.dataset.busy = "1";
+    button.disabled = true;
+    button.textContent = "申请中…";
+    var requestId = newRequestId();
+    fetch((device.baseUrl || "") + "/api/v1/download-requests", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        requestId: requestId,
+        requesterDeviceId: requesterId,
+        requesterDeviceName: "浏览器 · " + hostDeviceName,
+        fileId: file.fileId
+      })
+    }).then(function (response) {
+      if (!response.ok) {
+        return response.json().catch(function () { return null; }).then(function (payload) {
+          throw new Error((payload && payload.error && payload.error.message) || "下载申请发送失败");
+        });
+      }
+      button.textContent = "等待对方同意…";
+      showToast("已向「" + (device.deviceName || "对方设备") + "」发送下载申请，等待对方同意");
+      pollPrivateDownload(device, file, button, requestId, 0);
+    }).catch(function (error) {
+      resetRequestButton(button, "申请下载");
+      showToast(error && error.message ? error.message : "下载申请发送失败，对方可能已离线");
+    });
+  }
+
   function refreshFiles(showLoadingState) {
     if (loading) return Promise.resolve();
     loading = true;
@@ -284,17 +556,21 @@
     missingNote.hidden = true;
     return Promise.all([
       fetchJson("/api/v1/device"),
-      fetchJson("/api/v1/web/files")
+      fetchJson("/api/v1/web/files"),
+      fetchJson("/api/v1/web/devices").catch(function () { return { devices: [] }; })
     ]).then(function (results) {
       var device = results[0];
       var fileEnvelope = results[1];
+      var deviceEnvelope = results[2];
       if (device && device.deviceName) {
+        hostDeviceName = device.deviceName;
         deviceNameEl.textContent = device.deviceName;
         var platform = device.platform === "windows" ? "Windows 电脑" : device.platform === "android" ? "Android 设备" : "局域网设备";
         deviceMetaEl.textContent = platform + " · 汇总本机与附近在线设备的公开文件，无需安装应用";
       }
       onlinePill.hidden = false;
       lanPill.classList.remove("pill-offline");
+      renderDevices(Array.isArray(deviceEnvelope.devices) ? deviceEnvelope.devices : []);
       renderFiles(Array.isArray(fileEnvelope.files) ? fileEnvelope.files : []);
       finishLoading();
     }).catch(function (error) {
@@ -310,179 +586,85 @@
   }
 
   // -------------------------------------------------------------------------------------------
-  // Upload: every visitor can share files to the public channel; POST /api/v1/public/files
+  // Online sharing: files stay on the uploader's device; the host only relays chunks on demand.
   // -------------------------------------------------------------------------------------------
-
-  function setUploadControlsDisabled(disabled) {
-    if (uploadBtn) uploadBtn.disabled = disabled;
-    if (emptyUploadBtn) emptyUploadBtn.disabled = disabled;
-    refreshBtn.disabled = disabled || loading;
-  }
-
-  function updateUploadProgress(title, meta, fraction) {
-    if (uploadTitleEl) uploadTitleEl.textContent = title;
-    if (uploadMetaEl) uploadMetaEl.textContent = meta;
-    var percent = Math.max(0, Math.min(100, Math.round((fraction || 0) * 100)));
-    if (uploadProgressFill) uploadProgressFill.style.width = percent + "%";
-    if (uploadProgressTrack) uploadProgressTrack.setAttribute("aria-valuenow", String(percent));
+  var sourceClient = null;
+  if (window.QingzhouBrowserSource) {
+    sourceClient = new window.QingzhouBrowserSource({
+      onFilesChanged: function () {
+        var count = sourceClient ? sourceClient.fileCount() : 0;
+        if (count > 0) {
+          if (uploadPanel) uploadPanel.hidden = false;
+          if (uploadTitleEl) uploadTitleEl.textContent = "在线共享中（" + count + " 个文件）";
+          if (uploadMetaEl) uploadMetaEl.textContent = "文件不会保存到主机；请保持本页面打开，直到接收方下载完成。";
+        } else if (uploadPanel) {
+          uploadPanel.hidden = true;
+        }
+        refreshFiles(false);
+      },
+      onError: function (text) {
+        showToast(text);
+      }
+    });
   }
 
   function pickFiles() {
-    if (uploadActive || !fileInput) return;
-    fileInput.value = "";
-    fileInput.click();
-  }
-
-  function parseJsonSafe(text) {
-    try {
-      return text ? JSON.parse(text) : null;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function errorMessageFrom(xhr) {
-    var payload = parseJsonSafe(xhr.responseText);
-    if (payload && payload.error && payload.error.message) return payload.error.message;
-    if (xhr.status === 429) return "请求过于频繁，请稍后重试";
-    if (xhr.status === 415) return "当前浏览器或文件类型不受支持";
-    if (xhr.status === 403) return "仅允许同一局域网设备访问";
-    if (xhr.status === 503) return "设备暂时不可用，请稍后重试";
-    if (xhr.status === 507) return "设备存储空间不足，无法保存文件";
-    return "上传失败，请稍后重试";
-  }
-
-  function startUpload(files) {
-    if (uploadActive || !files.length) return;
-    uploadActive = true;
-    uploadCancelled = false;
-    uploadQueue = files.slice();
-    uploadTotal = uploadQueue.length;
-    uploadIndex = 0;
-    uploadSuccessCount = 0;
-    uploadFailureCount = 0;
-    uploadLastError = "";
-    uploadLastUploadedId = null;
-    if (uploadPanel) uploadPanel.hidden = false;
-    setUploadControlsDisabled(true);
-    uploadNext();
-  }
-
-  function uploadNext() {
-    if (!uploadActive) return;
-    if (uploadCancelled || uploadIndex >= uploadTotal) {
-      finishUpload(uploadCancelled);
+    if (!sourceClient) {
+      showToast("当前页面脚本未加载完整，请刷新页面后重试");
       return;
     }
-    var file = uploadQueue[uploadIndex];
-    var position = uploadIndex + 1;
-    var baseTitle = uploadTotal > 1 ? "正在上传（" + position + "/" + uploadTotal + "）" : "正在上传";
-    updateUploadProgress(baseTitle, file.name + " · 0%", 0);
-
-    var xhr = new XMLHttpRequest();
-    activeXhr = xhr;
-    xhr.open("POST", "/api/v1/public/files", true);
-    xhr.setRequestHeader("Content-Type", "application/octet-stream");
-    xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
-
-    xhr.upload.onprogress = function (event) {
-      if (!uploadActive || activeXhr !== xhr) return;
-      if (event.lengthComputable && event.total > 0) {
-        var fraction = event.loaded / event.total;
-        updateUploadProgress(baseTitle, file.name + " · " + Math.round(fraction * 100) + "%", fraction);
-      }
-    };
-
-    xhr.onload = function () {
-      if (activeXhr === xhr) activeXhr = null;
-      if (!uploadActive) return;
-      var payload = parseJsonSafe(xhr.responseText);
-      if (xhr.status === 200 || xhr.status === 201) {
-        uploadSuccessCount++;
-        var uploaded = payload && payload.file;
-        if (uploaded && uploaded.fileId) uploadLastUploadedId = uploaded.fileId;
-        uploadIndex++;
-        uploadNext();
-      } else {
-        uploadFailureCount++;
-        uploadLastError = errorMessageFrom(xhr);
-        uploadIndex++;
-        uploadNext();
-      }
-    };
-
-    xhr.onerror = function () {
-      if (activeXhr === xhr) activeXhr = null;
-      if (!uploadActive) return;
-      uploadFailureCount++;
-      uploadLastError = "网络中断，请确认设备仍在线后重试";
-      uploadIndex++;
-      uploadNext();
-    };
-
-    xhr.onabort = function () {
-      if (activeXhr === xhr) activeXhr = null;
-      if (!uploadActive) return;
-      uploadCancelled = true;
-      finishUpload(true);
-    };
-
-    xhr.send(file);
-  }
-
-  function finishUpload(cancelled) {
-    if (!uploadActive) return;
-    var uploadedCount = uploadSuccessCount;
-    var failedCount = uploadFailureCount;
-    var lastError = uploadLastError;
-    var uploadedId = uploadLastUploadedId;
-    uploadActive = false;
-    uploadCancelled = false;
-    activeXhr = null;
-    uploadQueue = [];
-    if (uploadPanel) uploadPanel.hidden = true;
-    setUploadControlsDisabled(false);
-
-    if (uploadedId) targetFileId = uploadedId;
-    if (uploadedCount > 0) {
-      var message;
-      if (cancelled) {
-        message = "已取消上传，已完成 " + uploadedCount + " 个文件";
-      } else if (failedCount > 0) {
-        message = "已上传 " + uploadedCount + " 个，另有 " + failedCount + " 个失败：" + lastError;
-      } else if (uploadedCount === 1) {
-        message = "文件已上传并公开到公共频道";
-      } else {
-        message = "已上传 " + uploadedCount + " 个文件并公开到公共频道";
-      }
-      showToast(message);
-      refreshFiles(false);
-    } else if (cancelled) {
-      showToast("已取消上传");
-    } else if (failedCount > 0) {
-      showToast(lastError || "上传失败，请稍后重试");
-    }
+    if (!fileInput) return;
+    fileInput.value = "";
+    fileInput.click();
   }
 
   if (fileInput) {
     fileInput.addEventListener("change", function () {
       if (!fileInput.files || fileInput.files.length === 0) return;
-      startUpload(Array.prototype.slice.call(fileInput.files));
+      if (!sourceClient) {
+        showToast("当前浏览器不支持在线共享，请更换现代浏览器");
+        return;
+      }
+      sourceClient.addFiles(fileInput.files);
+      fileInput.value = "";
     });
   }
   if (uploadBtn) uploadBtn.addEventListener("click", pickFiles);
   if (emptyUploadBtn) emptyUploadBtn.addEventListener("click", pickFiles);
   if (uploadCancelBtn) {
     uploadCancelBtn.addEventListener("click", function () {
-      if (!uploadActive) return;
-      uploadCancelled = true;
-      if (activeXhr) {
-        activeXhr.abort();
-      } else {
-        finishUpload(true);
-      }
+      if (!sourceClient) return;
+      sourceClient.stopAll();
+      showToast("已停止在线共享");
     });
   }
+
+  // Closing or leaving the page while files are still being shared aborts transfers.
+  window.addEventListener("beforeunload", function (event) {
+    if (sourceClient && sourceClient.fileCount() > 0) {
+      event.preventDefault();
+      event.returnValue = "";
+      return "";
+    }
+  });
+  window.addEventListener("pagehide", function () {
+    if (sourceClient && sourceClient.fileCount() > 0) sourceClient.stopAll();
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "hidden" && sourceClient && sourceClient.noteHidden()) {
+      showToast("请保持此页面打开：关闭或后台挂起页面会导致传输失败");
+    }
+  });
+
+  if (deviceModalClose) deviceModalClose.addEventListener("click", closeDeviceModal);
+  if (deviceModalScrim) deviceModalScrim.addEventListener("click", closeDeviceModal);
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && deviceModal && !deviceModal.hidden) closeDeviceModal();
+  });
+  devRefreshTimer = window.setInterval(function () {
+    if (deviceModal && !deviceModal.hidden) return;
+    refreshDevices();
+  }, 4000);
 
   retryBtn.addEventListener("click", function () { refreshFiles(true); });
   refreshBtn.addEventListener("click", function () { refreshFiles(false); });

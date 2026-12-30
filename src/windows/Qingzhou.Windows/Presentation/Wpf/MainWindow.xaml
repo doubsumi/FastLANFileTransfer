@@ -604,6 +604,35 @@
                                 </StackPanel>
                             </StackPanel>
 
+                            <!-- 下载申请（查看私有文件需源设备同意） -->
+                            <StackPanel x:Name="DownloadRequestPanel" Visibility="Collapsed">
+                                <Border Style="{StaticResource IconTileStyle}" Width="48" Height="48" HorizontalAlignment="Center">
+                                    <TextBlock Style="{StaticResource IconGlyphStyle}" Text="&#xE72E;" FontSize="20" />
+                                </Border>
+                                <TextBlock Text="收到下载申请" FontSize="19" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,14,0,0" />
+                                <TextBlock x:Name="DownloadRequestRequesterText" Text="" FontSize="12.5" Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Center" Margin="0,6,0,0" />
+                                <Border Style="{StaticResource ListRowStyle}" Margin="0,16,0,0" Padding="10,8">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Border Style="{StaticResource IconTileStyle}">
+                                            <TextBlock Style="{StaticResource IconGlyphStyle}" Text="&#xE7C3;" />
+                                        </Border>
+                                        <StackPanel Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
+                                            <TextBlock x:Name="DownloadRequestFileName" Text="" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock x:Name="DownloadRequestFileSize" Text="" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                                <TextBlock Text="只有你点击「同意」后，对方才能下载该文件；下载内容通过加密通道传输。申请约 1 分钟后过期。" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,12,0,0" />
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
+                                    <Button Content="拒绝" Style="{StaticResource PillOutlineButton}" Width="120" Height="40" Click="RejectDownloadRequest_Click" Margin="0,0,10,0" />
+                                    <Button Content="同意" Style="{StaticResource PillPrimaryButton}" Width="120" Height="40" Click="AcceptDownloadRequest_Click" />
+                                </StackPanel>
+                            </StackPanel>
+
                             <!-- 对方设备文件列表（多选批量下载） -->
                             <StackPanel x:Name="DeviceFilesPanel" Visibility="Collapsed">
                                 <Grid Margin="0,0,0,14">
@@ -650,7 +679,7 @@
                                                             <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
                                                             <TextBlock Text="{Binding SizeText}" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" />
                                                         </StackPanel>
-                                                        <Button Grid.Column="3" Content="下载" Style="{StaticResource PillSecondaryButton}" Height="32" Padding="13,0" FontSize="12"
+                                                        <Button Grid.Column="3" Content="{Binding ActionText}" Style="{StaticResource PillSecondaryButton}" Height="32" Padding="13,0" FontSize="12"
                                                                 Click="DownloadDeviceFile_Click" VerticalAlignment="Center" />
                                                     </Grid>
                                                 </Border>

@@ -63,11 +63,13 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
     implementation("io.ktor:ktor-server-core:3.3.3")
     implementation("io.ktor:ktor-server-cio:3.3.3")
+    implementation("io.ktor:ktor-server-websockets:3.3.3")
     implementation("io.ktor:ktor-client-core:3.3.3")
     implementation("io.ktor:ktor-client-cio:3.3.3")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation("io.ktor:ktor-client-websockets:3.3.3")
 }
 
 tasks.withType<Test>().configureEach {

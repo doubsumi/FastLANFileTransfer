@@ -22,7 +22,8 @@ data class PublishedFileDto(
     val fileId: String,
     val name: String,
     val size: Long? = null,
-    val modifiedAt: String? = null
+    val modifiedAt: String? = null,
+    val visibility: String? = null
 )
 
 @Serializable
@@ -38,11 +39,48 @@ data class WebPublicFileDto(
     val deviceName: String,
     val platform: String,
     val local: Boolean,
-    val downloadUrl: String
+    val downloadUrl: String,
+    val onlineSource: Boolean = false
 )
 
 @Serializable
 data class WebPublicFileListDto(val files: List<WebPublicFileDto>)
+
+@Serializable
+data class WebDeviceDto(
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String,
+    val local: Boolean,
+    val baseUrl: String
+)
+
+@Serializable
+data class WebDeviceListDto(val devices: List<WebDeviceDto>)
+
+@Serializable
+data class DownloadRequestDto(
+    val requestId: String,
+    val requesterDeviceId: String,
+    val requesterDeviceName: String,
+    val fileId: String
+)
+
+@Serializable
+data class DownloadRequestCreatedDto(
+    val requestId: String,
+    val status: String,
+    val expiresAt: String
+)
+
+@Serializable
+data class DownloadRequestStatusDto(
+    val requestId: String,
+    val status: String,
+    val expiresAt: String,
+    val inviteToken: String? = null,
+    val tokenExpiresAt: String? = null
+)
 
 @Serializable
 data class PublishedFileEnvelopeDto(val file: PublishedFileDto)

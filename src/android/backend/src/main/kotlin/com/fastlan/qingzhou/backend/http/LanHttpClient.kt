@@ -3,9 +3,13 @@ package com.fastlan.qingzhou.backend.http
 import com.fastlan.qingzhou.backend.model.ContentUnavailableException
 import com.fastlan.qingzhou.backend.model.DestinationUnavailableException
 import com.fastlan.qingzhou.backend.model.DiagnosticSink
+import com.fastlan.qingzhou.backend.model.FileVisibility
 import com.fastlan.qingzhou.backend.model.RemoteFileInfo
 import com.fastlan.qingzhou.backend.protocol.ApiException
 import com.fastlan.qingzhou.backend.protocol.DeviceInfoDto
+import com.fastlan.qingzhou.backend.protocol.DownloadRequestCreatedDto
+import com.fastlan.qingzhou.backend.protocol.DownloadRequestDto
+import com.fastlan.qingzhou.backend.protocol.DownloadRequestStatusDto
 import com.fastlan.qingzhou.backend.protocol.ErrorCode
 import com.fastlan.qingzhou.backend.protocol.FileListDto
 import com.fastlan.qingzhou.backend.protocol.OfferAcceptedDto
@@ -98,7 +102,8 @@ class LanHttpClient(
                 fileId = file.fileId,
                 name = FileNamePolicy.sanitize(file.name),
                 sizeBytes = file.size?.takeIf { it >= 0 },
-                modifiedAtEpochMillis = file.modifiedAt?.let(com.fastlan.qingzhou.backend.protocol.IsoTime::parseToMillis)
+                modifiedAtEpochMillis = file.modifiedAt?.let(com.fastlan.qingzhou.backend.protocol.IsoTime::parseToMillis),
+                visibility = file.visibility?.let(FileVisibility::fromWire) ?: FileVisibility.PUBLIC
             )
         }
     }
@@ -119,6 +124,32 @@ class LanHttpClient(
         }
         if (accepted.status != "accepted") throw unexpectedResponse()
         return accepted
+    }
+
+    suspend fun createDownloadRequest(endpoint: HttpEndpoint, request: DownloadRequestDto): DownloadRequestCreatedDto {
+        val payload = ProtocolJson.json.encodeToString(DownloadRequestDto.serializer(), request)
+        val response = requestWithTimeoutOrConnectFailure {
+            client.post("${endpoint.baseUrl}${Protocol.API_PREFIX}/download-requests") {
+                setBody(TextContent(payload, ContentType.Application.Json.withCharset(Charsets.UTF_8)))
+            }
+        }
+        if (!response.status.isSuccess()) throw responseToException(response)
+        val text = response.bodyAsText()
+        return try {
+            ProtocolJson.json.decodeFromString(DownloadRequestCreatedDto.serializer(), text)
+        } catch (e: Exception) {
+            throw unexpectedResponse(e)
+        }
+    }
+
+    suspend fun getDownloadRequest(endpoint: HttpEndpoint, requestId: String): DownloadRequestStatusDto {
+        val url = "${endpoint.baseUrl}${Protocol.API_PREFIX}/download-requests/${requestId.encodeURLPathPart()}"
+        val body = jsonRequest(url) ?: throw unexpectedResponse()
+        return try {
+            ProtocolJson.json.decodeFromString(DownloadRequestStatusDto.serializer(), body)
+        } catch (e: Exception) {
+            throw unexpectedResponse(e)
+        }
     }
 
     /**

@@ -59,9 +59,12 @@ class PublicChannelTest {
             assertEquals(404, privatePublic.statusCode())
             assertEquals("FILE_NOT_FOUND", jsonField(privatePublic.body().toString(Charsets.UTF_8), "code"))
             assertEquals(0, source.openCount.get())
-            // Private files are not listed on the non-public endpoint and cannot be downloaded
-            // without an invitation token.
-            assertEquals("{\"files\":[]}", httpGet("$urlA/api/v1/files").body().toString(Charsets.UTF_8))
+            // Private files are visible on the device detail listing (marked private), but cannot
+            // be downloaded without the source device's approval / an invitation token.
+            val privateListing = httpGet("$urlA/api/v1/files").body().toString(Charsets.UTF_8)
+            assertTrue(privateListing, privateListing.contains("\"fileId\":\"${published.fileId}\""))
+            assertTrue(privateListing, privateListing.contains("\"visibility\":\"private\""))
+            assertTrue(privateListing, privateListing.contains("\"name\":\"公共 报告.pdf\""))
             val privateDetail = httpGet("$urlA/api/v1/files/${published.fileId}/content")
             assertEquals(403, privateDetail.statusCode())
             assertEquals("INVITE_INVALID", jsonField(privateDetail.body().toString(Charsets.UTF_8), "code"))
@@ -93,16 +96,19 @@ class PublicChannelTest {
             // One open so far: this public-endpoint request.
             assertEquals(1, source.openCount.get())
 
-            // Non-public listing only shows public files; public device-detail download works.
+            // Non-public listing still shows the file, now marked public; public device-detail download works.
             val all = httpGet("$urlA/api/v1/files").body().toString(Charsets.UTF_8)
             assertTrue(all, all.contains(published.fileId))
+            assertTrue(all, all.contains("\"visibility\":\"public\""))
             assertEquals(200, httpGet("$urlA/api/v1/files/${published.fileId}/content").statusCode())
             assertEquals(2, source.openCount.get())
 
-            // Back to private: disappears from every listing and public content becomes 404.
+            // Back to private: disappears from the public channel, remains on device details, public content 404.
             assertTrue(a.engine.setVisibility(published.fileId, FileVisibility.PRIVATE))
             assertEquals("{\"files\":[]}", httpGet("$urlA/api/v1/public/files").body().toString(Charsets.UTF_8))
-            assertEquals("{\"files\":[]}", httpGet("$urlA/api/v1/files").body().toString(Charsets.UTF_8))
+            val afterPrivateList = httpGet("$urlA/api/v1/files").body().toString(Charsets.UTF_8)
+            assertTrue(afterPrivateList, afterPrivateList.contains(published.fileId))
+            assertTrue(afterPrivateList, afterPrivateList.contains("\"visibility\":\"private\""))
             val afterPrivate = httpGet("$urlA/api/v1/public/files/${published.fileId}/content")
             assertEquals(404, afterPrivate.statusCode())
             assertEquals("FILE_NOT_FOUND", jsonField(afterPrivate.body().toString(Charsets.UTF_8), "code"))
@@ -142,11 +148,13 @@ class PublicChannelTest {
             assertTrue("unexpected $downloaded", downloaded is TransferOutcome.Completed)
             assertArrayEquals(publicData, (b.store as MemoryReceiveStore).committedBytes("公开资料.zip"))
 
-            // Device-detail listing only exposes the public file, never the private one.
+            // Device-detail listing exposes both files, with visibility so the UI knows a private
+            // file needs a download application before its content can be fetched.
             val detail = b.engine.listRemoteFiles(a.engine.localDevice.deviceId)
             val detailFiles = (detail as RemoteFilesOutcome.Success).files
-            assertEquals(1, detailFiles.size)
-            assertEquals(pub.fileId, detailFiles.single().fileId)
+            assertEquals(2, detailFiles.size)
+            assertEquals(FileVisibility.PRIVATE, detailFiles.first { it.fileId == private.fileId }.visibility)
+            assertEquals(FileVisibility.PUBLIC, detailFiles.first { it.fileId == pub.fileId }.visibility)
 
             // If the sender hides the file, a public-endpoint request returns 404 before creating a payload.
             a.engine.setVisibility(pub.fileId, FileVisibility.PRIVATE)

@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -19,21 +19,21 @@ public sealed class LocalHttpHost : IAsyncDisposable
     private readonly Guid deviceId;
     private readonly string deviceName;
     private readonly IFileStore fileStore;
-    private readonly WindowsPublicUploadStore publicUploadStore;
+    private readonly BrowserRelayHub relayHub = new();
     private static readonly HttpClient WebPeerClient = new() { Timeout = TimeSpan.FromSeconds(2.5) };
     private readonly PeerRateLimiter rateLimiter = new();
     private WebApplication? app;
     public int Port { get; }
+    public BrowserRelayHub RelayHub => relayHub;
 
     public LocalHttpHost(int port, SessionState session, Guid deviceId, string deviceName,
-        IFileStore? fileStore = null, WindowsPublicUploadStore? publicUploadStore = null)
+        IFileStore? fileStore = null)
     {
         Port = port;
         this.session = session;
         this.deviceId = deviceId;
         this.deviceName = deviceName;
         this.fileStore = fileStore ?? new WindowsFileStore();
-        this.publicUploadStore = publicUploadStore ?? new WindowsPublicUploadStore();
     }
 
     /// <summary>Browser public-channel URL on the primary private LAN address, or null when offline/unavailable.</summary>
@@ -53,13 +53,24 @@ public sealed class LocalHttpHost : IAsyncDisposable
             .UseUrls($"http://0.0.0.0:{Port}");
         app = builder.Build();
 
+        app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(10) });
         app.Use(async (context, next) =>
         {
-            if (HttpMethods.IsGet(context.Request.Method) &&
-                (context.Request.Path.StartsWithSegments("/api/v1/public") ||
-                 context.Request.Path.StartsWithSegments("/api/v1/device")))
+            var path = context.Request.Path;
+            if (path.StartsWithSegments("/api/v1/public") ||
+                path.StartsWithSegments("/api/v1/device") ||
+                path.StartsWithSegments("/api/v1/files") ||
+                path.StartsWithSegments("/api/v1/download-requests") ||
+                path.StartsWithSegments("/api/v1/web"))
             {
                 context.Response.Headers.AccessControlAllowOrigin = "*";
+                if (HttpMethods.IsOptions(context.Request.Method))
+                {
+                    context.Response.Headers.AccessControlAllowMethods = "GET, POST, OPTIONS";
+                    context.Response.Headers.AccessControlAllowHeaders = "Content-Type, X-Qingzhou-Invite";
+                    context.Response.StatusCode = 204;
+                    return;
+                }
             }
             // Interaction-frequency limit per source IP only: one token per HTTP request at the
             // start; streaming transfers are never slowed or interrupted mid-body.
@@ -88,19 +99,100 @@ public sealed class LocalHttpHost : IAsyncDisposable
 
         app.MapGet("/api/v1/files", () => FileListResult(
             session.PublishedFiles
-                .Where(file => file.Visibility == FileVisibility.Public)
-                .Select(file => new FileItem(file.FileId, file.Name, file.Size, file.ModifiedAt))));
+                .Select(file => new FileItem(
+                    file.FileId, file.Name, file.Size, file.ModifiedAt,
+                    file.Visibility == FileVisibility.Public ? "public" : "private"))));
 
         app.MapGet("/api/v1/public/files", () =>
         {
             var files = session.PublishedFiles
                 .Where(file => file.Visibility == FileVisibility.Public)
-                .Select(file => new FileItem(file.FileId, file.Name, file.Size, file.ModifiedAt))
-                .Concat(session.PublicUploads.Select(file => new FileItem(file.FileId, file.Name, file.Size, file.ModifiedAt)));
+                .Select(file => new FileItem(file.FileId, file.Name, file.Size, file.ModifiedAt, "public"))
+                .Concat(relayHub.Files.Select(file => new FileItem(file.FileId, file.Name, file.Size, file.ModifiedAt, "public")));
             return FileListResult(files);
         });
 
+        app.Map("/api/v1/browser-source", relayHub.HandleAsync);
         app.MapGet("/api/v1/web/files", (Delegate)HandleWebFilesAsync);
+        app.MapGet("/api/v1/web/devices", () =>
+        {
+            var devices = new List<object>
+            {
+                new
+                {
+                    deviceId = deviceId.ToString(), deviceName, platform = "windows", local = true, baseUrl = ""
+                }
+            };
+            foreach (var device in session.Devices.OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase))
+            {
+                devices.Add(new
+                {
+                    deviceId = device.DeviceId.ToString(),
+                    deviceName = device.Name,
+                    platform = device.Platform == DevicePlatform.Windows ? "windows" : "android",
+                    local = false,
+                    baseUrl = $"http://{device.Address}:{device.HttpPort}"
+                });
+            }
+            return Results.Ok(new { devices });
+        });
+
+        app.MapPost("/api/v1/download-requests", async (HttpContext context) =>
+        {
+            DownloadRequestRequest? request;
+            try
+            {
+                request = await JsonSerializer.DeserializeAsync<DownloadRequestRequest>(context.Request.Body,
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web), context.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return JsonError(400, "INVALID_REQUEST", "下载申请内容无效");
+            }
+            if (request is null || request.FileId == Guid.Empty ||
+                !IsValidRequestId(request.RequestId) || !IsValidRequestId(request.RequesterDeviceId) ||
+                string.IsNullOrWhiteSpace(request.RequesterDeviceName) || request.RequesterDeviceName.Trim().Length > 128)
+            {
+                return JsonError(400, "INVALID_REQUEST", "下载申请内容无效");
+            }
+            var remote = context.Connection.RemoteIpAddress?.MapToIPv4().ToString() ?? string.Empty;
+            var (record, errorCode) = session.CreateDownloadRequest(
+                request.RequestId,
+                request.RequesterDeviceId,
+                request.RequesterDeviceName.Trim(),
+                request.FileId,
+                remote,
+                DateTimeOffset.UtcNow,
+                TimeSpan.FromSeconds(60));
+            if (record is null)
+            {
+                return errorCode switch
+                {
+                    "DUPLICATE_REQUEST" => JsonError(409, "DUPLICATE_REQUEST", "该下载申请已处理"),
+                    "FILE_NOT_FOUND" => JsonError(404, "FILE_NOT_FOUND", "文件不可用，请确认原文件仍存在"),
+                    "SERVICE_UNAVAILABLE" => JsonError(503, "SERVICE_UNAVAILABLE", "待处理申请过多，请稍后重试"),
+                    _ => JsonError(400, "INVALID_REQUEST", "下载申请内容无效")
+                };
+            }
+            return Results.Ok(new { requestId = record.RequestId, status = "pending", expiresAt = record.ExpiresAt });
+        });
+
+        app.MapGet("/api/v1/download-requests/{requestId}", (string requestId, HttpContext context) =>
+        {
+            if (!IsValidRequestId(requestId)) return JsonError(404, "REQUEST_NOT_FOUND", "下载申请不存在或已失效");
+            var remote = context.Connection.RemoteIpAddress?.MapToIPv4().ToString() ?? string.Empty;
+            var record = session.GetDownloadRequest(requestId, remote, DateTimeOffset.UtcNow);
+            if (record is null) return JsonError(404, "REQUEST_NOT_FOUND", "下载申请不存在或已失效");
+            var approved = record.Status == "approved";
+            return Results.Ok(new
+            {
+                requestId = record.RequestId,
+                status = record.Status,
+                expiresAt = approved ? record.TokenExpiresAt ?? record.ExpiresAt : record.ExpiresAt,
+                inviteToken = approved ? record.InviteToken : null,
+                tokenExpiresAt = approved ? record.TokenExpiresAt : null
+            });
+        });
 
         app.MapGet("/api/v1/files/{fileId:guid}/content", (Guid fileId, HttpContext context) =>
             ServeFileAsync(context, fileId, publicEndpoint: false));
@@ -108,8 +200,8 @@ public sealed class LocalHttpHost : IAsyncDisposable
         app.MapGet("/api/v1/public/files/{fileId:guid}/content", (Guid fileId, HttpContext context) =>
             ServeFileAsync(context, fileId, publicEndpoint: true));
 
-        Func<HttpContext, Task<IResult>> uploadHandler = HandlePublicUploadAsync;
-        app.MapPost("/api/v1/public/files", (Delegate)uploadHandler);
+        app.MapPost("/api/v1/public/files", () =>
+            JsonError(410, "BROWSER_UPLOAD_DEPRECATED", "该方式已停用，请刷新页面后使用浏览器在线共享"));
 
         app.MapPost("/api/v1/offers", async (HttpContext context) =>
         {
@@ -136,26 +228,6 @@ public sealed class LocalHttpHost : IAsyncDisposable
     private static IResult JsonError(int status, string code, string message) =>
         Results.Json(new { error = new { code, message } }, statusCode: status);
 
-    private static bool TryDecodeUploadName(string raw, out string decoded)
-    {
-        decoded = string.Empty;
-        for (var i = 0; i < raw.Length; i++)
-        {
-            if (raw[i] != '%') continue;
-            if (i + 2 >= raw.Length || !Uri.IsHexDigit(raw[i + 1]) || !Uri.IsHexDigit(raw[i + 2])) return false;
-            i += 2;
-        }
-        try
-        {
-            decoded = Uri.UnescapeDataString(raw).Trim();
-            return true;
-        }
-        catch (UriFormatException)
-        {
-            return false;
-        }
-    }
-
     private sealed record PeerFile(string FileId, string Name, long? Size, DateTimeOffset? ModifiedAt);
     private sealed record PeerFileEnvelope(PeerFile[]? Files);
 
@@ -174,16 +246,16 @@ public sealed class LocalHttpHost : IAsyncDisposable
             {
                 fileId = file.FileId.ToString(), name = file.Name, size = file.Size, modifiedAt = file.ModifiedAt,
                 deviceId = deviceId.ToString(), deviceName, platform = "windows", local = true,
-                downloadUrl = $"/api/v1/public/files/{file.FileId}/content"
+                downloadUrl = $"/api/v1/public/files/{file.FileId}/content", onlineSource = false
             });
         }
-        foreach (var upload in session.PublicUploads)
+        foreach (var relay in relayHub.Files)
         {
             items.Add(new
             {
-                fileId = upload.FileId.ToString(), name = upload.Name, size = upload.Size, modifiedAt = upload.ModifiedAt,
+                fileId = relay.FileId.ToString(), name = relay.Name, size = relay.Size, modifiedAt = relay.ModifiedAt,
                 deviceId = deviceId.ToString(), deviceName, platform = "windows", local = true,
-                downloadUrl = $"/api/v1/public/files/{upload.FileId}/content"
+                downloadUrl = $"/api/v1/public/files/{relay.FileId}/content", onlineSource = true
             });
         }
 
@@ -221,97 +293,10 @@ public sealed class LocalHttpHost : IAsyncDisposable
         return Results.Ok(new { files = items });
     }
 
-    private async Task<IResult> HandlePublicUploadAsync(HttpContext context)
-    {
-        var mediaType = context.Request.ContentType?.Split(';')[0].Trim();
-        if (!string.Equals(mediaType, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
-        {
-            return JsonError(415, "UNSUPPORTED_MEDIA", "仅支持以原始文件流上传");
-        }
-        var rawName = context.Request.Headers["X-File-Name"].ToString();
-        if (string.IsNullOrWhiteSpace(rawName) || rawName.Length > 1024)
-        {
-            return JsonError(400, "INVALID_REQUEST", "文件名无效");
-        }
-        if (!TryDecodeUploadName(rawName, out var decodedName))
-        {
-            return JsonError(400, "INVALID_REQUEST", "文件名无效");
-        }
-        if (decodedName.Length == 0 || decodedName.Length > 1024 || decodedName.Any(ch => ch < 0x20 || ch == 0x7F))
-        {
-            return JsonError(400, "INVALID_REQUEST", "文件名无效");
-        }
-        long? declaredLength = null;
-        if (context.Request.ContentLength is long length)
-        {
-            if (length < 0) return JsonError(400, "INVALID_REQUEST", "请求内容无效");
-            declaredLength = length;
-        }
+    private sealed record FileItem(Guid FileId, string Name, long? Size, DateTimeOffset? ModifiedAt, string Visibility);
 
-        var safeName = WindowsFileStore.SanitizeName(decodedName);
-        string partPath;
-        try
-        {
-            partPath = publicUploadStore.CreatePartPath();
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return JsonError(507, "DESTINATION_UNAVAILABLE", "无法保存文件，请检查存储空间");
-        }
-
-        var committed = false;
-        long total = 0;
-        try
-        {
-            await using (var output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None,
-                256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
-            {
-                var buffer = new byte[256 * 1024];
-                int read;
-                while ((read = await context.Request.Body.ReadAsync(buffer, context.RequestAborted)) > 0)
-                {
-                    total += read;
-                    await output.WriteAsync(buffer.AsMemory(0, read), context.RequestAborted);
-                }
-                await output.FlushAsync(context.RequestAborted);
-            }
-            if (declaredLength is long expected && total != expected)
-            {
-                return JsonError(400, "INVALID_REQUEST", "上传中断，文件未保存");
-            }
-            var finalPath = publicUploadStore.CommitPart(partPath, safeName);
-            committed = true;
-            var finalName = Path.GetFileName(finalPath);
-            var fileId = Guid.NewGuid();
-            var modifiedAt = DateTimeOffset.UtcNow;
-            session.AddPublicUpload(new PublicUploadFile(fileId, finalName, total, modifiedAt, finalPath));
-            return Results.Json(new
-            {
-                file = new { fileId, name = finalName, size = total, modifiedAt }
-            }, statusCode: 201);
-        }
-        catch (OperationCanceledException)
-        {
-            return Results.Empty;
-        }
-        catch (BadHttpRequestException)
-        {
-            return JsonError(400, "INVALID_REQUEST", "上传中断，文件未保存");
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return JsonError(507, "DESTINATION_UNAVAILABLE", "无法保存文件，请检查存储空间");
-        }
-        finally
-        {
-            if (!committed)
-            {
-                publicUploadStore.DeletePart(partPath);
-            }
-        }
-    }
-
-    private sealed record FileItem(Guid FileId, string Name, long? Size, DateTimeOffset? ModifiedAt);
+    private static bool IsValidRequestId(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && value.Length <= 128 && value.All(ch => !char.IsWhiteSpace(ch) && ch >= 0x20);
 
     private static IResult FileListResult(IEnumerable<FileItem> files) => Results.Ok(new
     {
@@ -320,15 +305,47 @@ public sealed class LocalHttpHost : IAsyncDisposable
             fileId = file.FileId,
             name = file.Name,
             size = file.Size,
-            modifiedAt = file.ModifiedAt
+            modifiedAt = file.ModifiedAt,
+            visibility = file.Visibility
         })
     });
+
+    private async Task<IResult> ServeRelayAsync(HttpContext context, Guid fileId)
+    {
+        BrowserRelayHub.ContentStream relay;
+        try
+        {
+            relay = await relayHub.OpenStreamAsync(fileId, context.RequestAborted);
+        }
+        catch (RelayException exception)
+        {
+            return JsonError(exception.StatusCode, exception.Code, exception.Message);
+        }
+        await using (relay)
+        {
+            context.Response.ContentType = "application/octet-stream";
+            context.Response.ContentLength = relay.ContentLength;
+            context.Response.Headers.ContentEncoding = "identity";
+            context.Response.Headers.CacheControl = "no-store";
+            context.Response.Headers.ContentDisposition = BuildContentDisposition(relay.FileName);
+            try
+            {
+                await relay.CopyToAsync(context.Response.Body, 256 * 1024, context.RequestAborted);
+            }
+            catch (OperationCanceledException)
+            {
+                return Results.Empty;
+            }
+        }
+        return Results.Empty;
+    }
 
     private async Task<IResult> ServeFileAsync(HttpContext context, Guid fileId, bool publicEndpoint)
     {
         string sourcePath;
         string fileName;
         string? encryptionToken = null;
+        var plainText = !publicEndpoint && string.Equals(context.Request.Query["plain"].FirstOrDefault(), "1", StringComparison.Ordinal);
         if (publicEndpoint)
         {
             var file = session.FindFile(fileId);
@@ -339,18 +356,13 @@ public sealed class LocalHttpHost : IAsyncDisposable
             }
             else
             {
-                var upload = session.FindPublicUpload(fileId);
-                if (upload is null)
-                {
-                    return JsonError(404, "FILE_NOT_FOUND", "文件不可用，请确认原文件仍存在");
-                }
-                sourcePath = upload.StoragePath;
-                fileName = upload.Name;
+                return await ServeRelayAsync(context, fileId);
             }
         }
         else
         {
             var inviteToken = context.Request.Headers["X-Qingzhou-Invite"].FirstOrDefault();
+            if (string.IsNullOrEmpty(inviteToken)) inviteToken = context.Request.Query["invite"].FirstOrDefault();
             if (!string.IsNullOrEmpty(inviteToken))
             {
                 // Invitation download: only the invited device (token + matching fileId + source
@@ -368,7 +380,9 @@ public sealed class LocalHttpHost : IAsyncDisposable
                 }
                 sourcePath = file.SourceReference;
                 fileName = file.Name;
-                encryptionToken = inviteToken;
+                // Browser downloads cannot decrypt the app-to-app AES-CTR stream; with a valid invite
+                // token a browser may request plaintext (?plain=1) while app clients keep encryption.
+                encryptionToken = plainText ? null : inviteToken;
             }
             else
             {
@@ -408,7 +422,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
         context.Response.ContentLength = stream.Length;
         context.Response.Headers.ContentEncoding = "identity";
         context.Response.Headers.CacheControl = "no-store";
-        if (publicEndpoint)
+        if (publicEndpoint || plainText)
         {
             context.Response.Headers.ContentDisposition = BuildContentDisposition(fileName);
         }
@@ -441,6 +455,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
         ["index.html"] = "web/index.html",
         ["assets/app.css"] = "web/assets/app.css",
         ["assets/app.js"] = "web/assets/app.js",
+        ["assets/browser-source.js"] = "web/assets/browser-source.js",
         ["assets/logo.svg"] = "web/assets/logo.svg",
         ["assets/apple-touch-icon.png"] = "web/assets/apple-touch-icon.png"
     };
@@ -490,6 +505,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        await relayHub.CloseAllAsync();
         if (app is not null) await app.StopAsync();
         if (app is not null) await app.DisposeAsync();
     }
@@ -497,4 +513,7 @@ public sealed class LocalHttpHost : IAsyncDisposable
     private sealed record OfferRequest(Guid OfferId, Guid SourceDeviceId, string SourceDeviceName,
         Guid FileId, string FileName, long? FileSize, DateTimeOffset ExpiresAt, int? SourceHttpPort,
         string? InviteToken);
+
+    private sealed record DownloadRequestRequest(string RequestId, string RequesterDeviceId,
+        string RequesterDeviceName, Guid FileId);
 }

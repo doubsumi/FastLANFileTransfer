@@ -46,6 +46,7 @@ public partial class MainWindow : Window
 
     private readonly Dictionary<Guid, List<RemoteFileDto>> remotePublicCache = new();
     private readonly Queue<ReceiveOffer> offerQueue = new();
+    private readonly Queue<DownloadRequestRecord> downloadRequestQueue = new();
     private readonly DispatcherTimer publicPollTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly DispatcherTimer toastTimer = new();
     private readonly DispatcherTimer statusEllipsisTimer = new() { Interval = TimeSpan.FromMilliseconds(420) };
@@ -60,6 +61,7 @@ public partial class MainWindow : Window
 
     private ModalKind currentModal = ModalKind.None;
     private ReceiveOffer? currentOffer;
+    private DownloadRequestRecord? currentDownloadRequest;
     private NearbyDevice? deviceFilesTarget;
     private NearbyDevice? offerPickerDevice;
     private List<PublishedFile> offerPickerFiles = [];
@@ -70,7 +72,7 @@ public partial class MainWindow : Window
     private CancellationTokenSource? downloadCts;
     private Func<Task>? toastAction;
 
-    private enum ModalKind { None, Offer, DeviceFiles, OfferPicker }
+    private enum ModalKind { None, Offer, DownloadRequest, DeviceFiles, OfferPicker }
 
     public MainWindow(SessionState session, UdpDiscoveryService discovery, LocalHttpHost httpHost)
     {
@@ -88,6 +90,8 @@ public partial class MainWindow : Window
 
         session.Changed += Session_Changed;
         session.OfferReceived += Session_OfferReceived;
+        session.DownloadRequestReceived += Session_DownloadRequestReceived;
+        httpHost.RelayHub.Changed += RelayHub_Changed;
         discovery.DeviceSeen += Discovery_DeviceSeen;
         discovery.DeviceOffline += Discovery_DeviceOffline;
         toastTimer.Tick += (_, _) => HideToast();
@@ -141,6 +145,7 @@ public partial class MainWindow : Window
     {
         session.Changed -= Session_Changed;
         session.OfferReceived -= Session_OfferReceived;
+        session.DownloadRequestReceived -= Session_DownloadRequestReceived;
         discovery.DeviceSeen -= Discovery_DeviceSeen;
         discovery.DeviceOffline -= Discovery_DeviceOffline;
         publicPollTimer.Stop();
@@ -170,7 +175,7 @@ public partial class MainWindow : Window
             WindowRootBorder.CornerRadius = new CornerRadius(18);
             WindowRootBorder.Margin = new Thickness(8);
         }
-        if (WindowState != WindowState.Minimized && currentModal == ModalKind.None) TryShowNextOffer();
+        if (WindowState != WindowState.Minimized && currentModal == ModalKind.None) TryShowNextPrompt();
     }
 
     // 无边框透明窗口不再使用 WindowChrome，标题栏拖动与双击最大化自行处理
@@ -281,6 +286,17 @@ public partial class MainWindow : Window
     // ============================================================================================
     // Session / discovery events and refreshes
     // ============================================================================================
+
+    private void RelayHub_Changed(object? sender, EventArgs e)
+    {
+        void Refresh()
+        {
+            publicSignature = "";
+            RefreshPublicChannel();
+        }
+        if (Dispatcher.CheckAccess()) Refresh();
+        else _ = Dispatcher.BeginInvoke(new Action(Refresh));
+    }
 
     private void Session_Changed(object? sender, EventArgs e) =>
         Dispatcher.BeginInvoke(new Action(RefreshAll));
@@ -448,7 +464,7 @@ public partial class MainWindow : Window
     private void RefreshPublicChannel()
     {
         var local = session.PublishedFiles.Where(file => file.Visibility == FileVisibility.Public).ToList();
-        var localUploads = session.PublicUploads.ToList();
+        var localUploads = httpHost.RelayHub.Files;
         var devices = session.Devices.OrderBy(d => d.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
         var remote = devices
             .Where(device => remotePublicCache.ContainsKey(device.DeviceId))
@@ -482,10 +498,10 @@ public partial class MainWindow : Window
                 null,
                 new RemoteFileDto { FileId = upload.FileId, Name = upload.Name, Size = upload.Size },
                 true,
-                $"{FormatFileSize(upload.Size)} · 本机 · 浏览器上传",
+                $"{FormatFileSize(upload.Size)} · 本机 · 浏览器在线",
                 "下载",
                 selectedPublic.Contains(key),
-                isPublicUpload: true));
+                isBrowserRelay: true));
         }
         foreach (var (device, file) in remote)
         {
@@ -841,7 +857,8 @@ public partial class MainWindow : Window
             }
             foreach (var file in files)
             {
-                deviceFiles.Add(new DeviceFileItem(file, file.Name, FormatFileSize(file.Size), "\uE7C3", false));
+                var sizeText = (file.IsPrivate ? "私有 · " : "") + FormatFileSize(file.Size);
+                deviceFiles.Add(new DeviceFileItem(file, file.Name, sizeText, "\uE7C3", false));
             }
             DeviceFilesScroll.Visibility = Visibility.Visible;
         }
@@ -861,7 +878,87 @@ public partial class MainWindow : Window
         if ((sender as FrameworkElement)?.DataContext is not DeviceFileItem item || deviceFilesTarget is null) return;
         var device = deviceFilesTarget;
         CloseModal();
-        await DownloadRemoteFileAsync(device, item.File, publicEndpoint: false);
+        if (item.File.IsPrivate)
+        {
+            await RequestPrivateDownloadAsync(device, item.File);
+        }
+        else
+        {
+            await DownloadRemoteFileAsync(device, item.File, publicEndpoint: false);
+        }
+    }
+
+    /// <summary>Receiver-initiated private download: ask the source device, wait for approval, then download.</summary>
+    private async Task RequestPrivateDownloadAsync(NearbyDevice device, RemoteFileDto file)
+    {
+        var requestId = Guid.NewGuid().ToString();
+        try
+        {
+            using var startTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var payload = new
+            {
+                requestId,
+                requesterDeviceId = discovery.DeviceId,
+                requesterDeviceName = Environment.MachineName,
+                fileId = file.FileId
+            };
+            using var response = await httpClient.PostAsJsonAsync(
+                $"http://{device.Address}:{device.HttpPort}/api/v1/download-requests", payload, startTimeout.Token);
+            if (!response.IsSuccessStatusCode)
+            {
+                ShowToast(await TryReadErrorMessageAsync(response) ?? "下载申请发送失败，对方可能已经离线");
+                return;
+            }
+            ShowToast($"已向「{device.Name}」发送「{file.Name}」的下载申请，等待对方同意");
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(75);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                await Task.Delay(600);
+                using var pollTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                using var statusResponse = await httpClient.GetAsync(
+                    $"http://{device.Address}:{device.HttpPort}/api/v1/download-requests/{Uri.EscapeDataString(requestId)}",
+                    pollTimeout.Token);
+                if (!statusResponse.IsSuccessStatusCode)
+                {
+                    if (statusResponse.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    {
+                        ShowToast("下载申请已过期，对方未响应");
+                        return;
+                    }
+                    ShowToast(await TryReadErrorMessageAsync(statusResponse) ?? "下载申请状态查询失败");
+                    return;
+                }
+                using var document = JsonDocument.Parse(await statusResponse.Content.ReadAsStringAsync());
+                var root = document.RootElement;
+                var status = root.TryGetProperty("status", out var statusElement) ? statusElement.GetString() : null;
+                if (status == "approved")
+                {
+                    var token = root.TryGetProperty("inviteToken", out var tokenElement) ? tokenElement.GetString() : null;
+                    if (string.IsNullOrEmpty(token))
+                    {
+                        ShowToast("对方返回的授权无效");
+                        return;
+                    }
+                    await DownloadRemoteFileAsync(device, file, publicEndpoint: false, inviteToken: token);
+                    return;
+                }
+                if (status == "rejected")
+                {
+                    ShowToast($"「{device.Name}」拒绝了「{file.Name}」的下载申请");
+                    return;
+                }
+                if (status == "expired")
+                {
+                    ShowToast("下载申请已过期，对方未响应");
+                    return;
+                }
+            }
+            ShowToast("下载申请已过期，对方未响应");
+        }
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or OperationCanceledException or JsonException)
+        {
+            ShowToast("下载申请发送失败，对方可能已经离线");
+        }
     }
 
     private void SendOffer_Click(object sender, RoutedEventArgs e)
@@ -999,10 +1096,18 @@ public partial class MainWindow : Window
         {
             if (offer.ExpiresAt <= DateTimeOffset.UtcNow) return;
             offerQueue.Enqueue(offer);
-            TryShowNextOffer();
+            TryShowNextPrompt();
         }));
 
-    private void TryShowNextOffer()
+    private void Session_DownloadRequestReceived(object? sender, DownloadRequestRecord request) =>
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (request.ExpiresAt <= DateTimeOffset.UtcNow) return;
+            downloadRequestQueue.Enqueue(request);
+            TryShowNextPrompt();
+        }));
+
+    private void TryShowNextPrompt()
     {
         if (currentModal != ModalKind.None || WindowState == WindowState.Minimized) return;
         while (offerQueue.Count > 0)
@@ -1020,6 +1125,44 @@ public partial class MainWindow : Window
             ShowModal(ModalKind.Offer);
             return;
         }
+        while (downloadRequestQueue.Count > 0)
+        {
+            var request = downloadRequestQueue.Peek();
+            if (request.ExpiresAt <= DateTimeOffset.UtcNow || request.Status != "pending")
+            {
+                downloadRequestQueue.Dequeue();
+                continue;
+            }
+            currentDownloadRequest = request;
+            DownloadRequestRequesterText.Text = $"「{request.RequesterDeviceName}」申请下载你的私有文件";
+            DownloadRequestFileName.Text = request.FileName;
+            DownloadRequestFileSize.Text = FormatFileSize(request.FileSize);
+            ShowModal(ModalKind.DownloadRequest);
+            return;
+        }
+    }
+
+    private void AcceptDownloadRequest_Click(object sender, RoutedEventArgs e)
+    {
+        var request = currentDownloadRequest;
+        if (request is null) return;
+        currentDownloadRequest = null;
+        downloadRequestQueue.Dequeue();
+        CloseModal();
+        var approved = session.ApproveDownloadRequest(request.RequestId, DateTimeOffset.UtcNow);
+        if (approved is null) ShowToast("文件已不可用，无法同意该申请");
+        else ShowToast($"已同意「{request.RequesterDeviceName}」下载「{request.FileName}」");
+    }
+
+    private void RejectDownloadRequest_Click(object sender, RoutedEventArgs e)
+    {
+        var request = currentDownloadRequest;
+        if (request is null) return;
+        currentDownloadRequest = null;
+        downloadRequestQueue.Dequeue();
+        CloseModal();
+        session.RejectDownloadRequest(request.RequestId, DateTimeOffset.UtcNow);
+        ShowToast($"已拒绝「{request.RequesterDeviceName}」的下载申请");
     }
 
     private async void AcceptOffer_Click(object sender, RoutedEventArgs e)
@@ -1060,6 +1203,7 @@ public partial class MainWindow : Window
     {
         currentModal = kind;
         OfferPanel.Visibility = kind == ModalKind.Offer ? Visibility.Visible : Visibility.Collapsed;
+        DownloadRequestPanel.Visibility = kind == ModalKind.DownloadRequest ? Visibility.Visible : Visibility.Collapsed;
         DeviceFilesPanel.Visibility = kind == ModalKind.DeviceFiles ? Visibility.Visible : Visibility.Collapsed;
         OfferPickerPanel.Visibility = kind == ModalKind.OfferPicker ? Visibility.Visible : Visibility.Collapsed;
         ModalLayer.Visibility = Visibility.Visible;
@@ -1075,7 +1219,9 @@ public partial class MainWindow : Window
         offerPickerFiles = [];
         selectedOfferFileIds = [];
         OfferSenderText.Text = "";
-        TryShowNextOffer();
+        currentDownloadRequest = null;
+        DownloadRequestRequesterText.Text = "";
+        TryShowNextPrompt();
     }
 
     private void ModalScrim_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -1090,9 +1236,9 @@ public partial class MainWindow : Window
     private async void PublicItemAction_Click(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not PublicItem item) return;
-        if (item.IsPublicUpload)
+        if (item.IsBrowserRelay)
         {
-            await DownloadLocalPublicUploadAsync(item.File);
+            await DownloadLocalRelayFileAsync(item.File);
             return;
         }
         if (item.IsLocal)
@@ -1105,43 +1251,52 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Saves a browser-uploaded public-channel file into Downloads/轻舟 as the user's own copy.
-    /// The public-channel entry stays available afterwards.
+    /// Saves a browser online-source file into Downloads/轻舟 as the user's own copy. Bytes are
+    /// pulled on demand from the uploader's browser; no host-side source file exists.
     /// </summary>
-    private async Task DownloadLocalPublicUploadAsync(RemoteFileDto file)
+    private async Task DownloadLocalRelayFileAsync(RemoteFileDto file)
     {
-        var upload = session.FindPublicUpload(file.FileId);
-        if (upload is null || !File.Exists(upload.StoragePath))
-        {
-            ShowToast("文件不可用，可能已被移除");
-            return;
-        }
+        BrowserRelayHub.ContentStream relay;
         try
         {
-            var partPath = await fileStore.CreatePartAsync(upload.Name, CancellationToken.None);
+            relay = await httpHost.RelayHub.OpenStreamAsync(file.FileId, CancellationToken.None);
+        }
+        catch (RelayException exception)
+        {
+            ShowToast(exception.Message);
+            return;
+        }
+        await using (relay)
+        {
             try
             {
-                await using (var input = new FileStream(upload.StoragePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                    256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
-                await using (var output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None,
-                    256 * 1024, FileOptions.Asynchronous))
+                var partPath = await fileStore.CreatePartAsync(relay.FileName, CancellationToken.None);
+                try
                 {
-                    await input.CopyToAsync(output);
-                    await output.FlushAsync();
+                    await using (var output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None,
+                        256 * 1024, FileOptions.Asynchronous))
+                    {
+                        await relay.CopyToAsync(output, 256 * 1024);
+                        await output.FlushAsync();
+                    }
                 }
+                catch
+                {
+                    await fileStore.DeletePartAsync(partPath, CancellationToken.None);
+                    throw;
+                }
+                var savedPath = await fileStore.CommitPartAsync(partPath, relay.FileName, CancellationToken.None);
+                RefreshDownloadHistory();
+                ShowToast($"已下载「{Path.GetFileName(savedPath)}」到 Downloads/轻舟");
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                ShowToast("下载失败，请检查存储空间");
             }
             catch
             {
-                await fileStore.DeletePartAsync(partPath, CancellationToken.None);
-                throw;
+                ShowToast("下载失败，请确认上传者页面仍保持打开");
             }
-            var savedPath = await fileStore.CommitPartAsync(partPath, upload.Name, CancellationToken.None);
-            RefreshDownloadHistory();
-            ShowToast($"已下载「{Path.GetFileName(savedPath)}」到 Downloads/轻舟");
-        }
-        catch
-        {
-            ShowToast("下载失败，请检查存储空间");
         }
     }
 
@@ -1392,28 +1547,28 @@ public partial class MainWindow : Window
     }
 
     private static string PublicKey(PublicItem item) =>
-        item.IsPublicUpload ? "U:" + item.File.FileId
+        item.IsBrowserRelay ? "U:" + item.File.FileId
         : item.IsLocal ? "L:" + item.File.FileId
         : $"R:{item.Device!.DeviceId}:{item.File.FileId}";
 
     private async void BatchDownloadPublic_Click(object sender, RoutedEventArgs e)
     {
         var selected = publicItems.Where(item => selectedPublic.Contains(PublicKey(item))).ToList();
-        var uploads = selected.Where(item => item.IsPublicUpload).Select(item => item.File).ToArray();
+        var relays = selected.Where(item => item.IsBrowserRelay).Select(item => item.File).ToArray();
         var targets = selected
             .Where(item => !item.IsLocal && item.Device is not null)
             .Select(item => (Device: item.Device!, File: item.File))
             .ToArray();
-        if (uploads.Length == 0 && targets.Length == 0)
+        if (relays.Length == 0 && targets.Length == 0)
         {
             ShowToast("所选文件中没有可下载的文件");
             return;
         }
         selectedPublic.Clear();
         UpdatePublicBatchBar();
-        foreach (var upload in uploads)
+        foreach (var relay in relays)
         {
-            await DownloadLocalPublicUploadAsync(upload);
+            await DownloadLocalRelayFileAsync(relay);
         }
         foreach (var (device, file) in targets)
         {
@@ -1457,7 +1612,8 @@ public partial class MainWindow : Window
         CloseModal();
         foreach (var file in targets)
         {
-            await DownloadRemoteFileAsync(device, file, publicEndpoint: false);
+            if (file.IsPrivate) await RequestPrivateDownloadAsync(device, file);
+            else await DownloadRemoteFileAsync(device, file, publicEndpoint: false);
         }
     }
 
@@ -1470,8 +1626,7 @@ public partial class MainWindow : Window
         RefreshDownloadHistory();
         WriteLocations.ItemsSource = new[]
         {
-            new WriteLocation("接收文件、浏览器上传及临时 .part 文件", fileStore.ReceiveDirectory),
-            new WriteLocation("浏览器上传的公共频道临时文件（退出自动清理）", new WindowsPublicUploadStore().Root),
+            new WriteLocation("接收文件及临时 .part 文件", fileStore.ReceiveDirectory),
             new WriteLocation("外观设置 settings.json", SettingsStore.DirectoryPath),
             new WriteLocation("程序与安装版卸载文件", AppContext.BaseDirectory),
             new WriteLocation("安装版开始菜单快捷方式", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "轻舟")),
@@ -1735,7 +1890,7 @@ public partial class MainWindow : Window
     public sealed class PublicItem
     {
         public PublicItem(NearbyDevice? Device, RemoteFileDto File, bool IsLocal, string MetaText, string ActionText,
-            bool isSelected, bool isPublicUpload = false)
+            bool isSelected, bool isBrowserRelay = false)
         {
             this.Device = Device;
             this.File = File;
@@ -1743,13 +1898,13 @@ public partial class MainWindow : Window
             this.MetaText = MetaText;
             this.ActionText = ActionText;
             IsSelected = isSelected;
-            IsPublicUpload = isPublicUpload;
+            IsBrowserRelay = isBrowserRelay;
         }
 
         public NearbyDevice? Device { get; }
         public RemoteFileDto File { get; }
         public bool IsLocal { get; }
-        public bool IsPublicUpload { get; }
+        public bool IsBrowserRelay { get; }
         public string Name => File.Name;
         public string MetaText { get; }
         public string Glyph => "\uE7C3";
@@ -1773,6 +1928,7 @@ public partial class MainWindow : Window
         public string SizeText { get; }
         public string Glyph { get; }
         public bool IsSelected { get; set; }
+        public string ActionText => File.IsPrivate ? "申请下载" : "下载";
     }
 
     public sealed class OfferOptionItem
@@ -1812,5 +1968,7 @@ public partial class MainWindow : Window
         [JsonPropertyName("fileId")] public Guid FileId { get; set; }
         [JsonPropertyName("name")] public string Name { get; set; } = "";
         [JsonPropertyName("size")] public long? Size { get; set; }
+        [JsonPropertyName("visibility")] public string? Visibility { get; set; }
+        [JsonIgnore] public bool IsPrivate => string.Equals(Visibility, "private", StringComparison.OrdinalIgnoreCase);
     }
 }

@@ -41,6 +41,17 @@
       </div>
     </section>
 
+    <section class="list-section" aria-labelledby="devicesTitle">
+      <div class="section-head">
+        <div class="section-title-wrap">
+          <h2 id="devicesTitle">附近设备</h2>
+          <span class="count-badge" id="deviceCount" hidden>0</span>
+        </div>
+      </div>
+      <p class="section-hint">点击设备查看其发布的文件；私有文件下载前需要向源设备发起申请，对方同意后才能下载。</p>
+      <div id="deviceList" class="device-list" aria-live="polite"></div>
+    </section>
+
     <section class="list-section" aria-labelledby="listTitle">
       <div class="section-head">
         <div class="section-title-wrap">
@@ -48,13 +59,13 @@
           <span class="count-badge" id="fileCount" hidden>0</span>
         </div>
         <div class="section-actions">
-          <button type="button" class="pill pill-primary" id="uploadBtn" aria-label="上传文件到公共频道">
+          <button type="button" class="pill pill-primary" id="uploadBtn" aria-label="共享文件到公共频道">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 16V6"></path>
               <path d="M8 9.5l4-4 4 4"></path>
               <path d="M5 19.5h14"></path>
             </svg>
-            上传文件
+            共享文件
           </button>
           <button type="button" class="pill pill-secondary" id="refreshBtn" aria-label="刷新文件列表">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -67,17 +78,19 @@
       </div>
       <input type="file" id="fileInput" multiple hidden>
 
+      <div class="card share-notice" id="shareNotice" role="note">
+        <strong>重要提醒：</strong>点击「共享文件」后，文件不会上传保存到主机；<strong>上传者浏览器标签页必须保持打开，直到接收方下载完成。中途关闭页面会导致传输失败。</strong>
+      </div>
+
       <div id="uploadPanel" class="card upload-card" hidden role="status" aria-live="polite">
         <div class="upload-head">
           <div class="upload-copy">
-            <p class="upload-title" id="uploadTitle">正在上传</p>
-            <p class="upload-meta" id="uploadMeta">准备中…</p>
+            <p class="upload-title" id="uploadTitle">在线共享中</p>
+            <p class="upload-meta" id="uploadMeta">文件不会保存到主机；请保持本页面打开，直到接收方下载完成。</p>
           </div>
-          <button type="button" class="pill pill-secondary pill-small" id="uploadCancelBtn">取消</button>
+          <button type="button" class="pill pill-secondary pill-small" id="uploadCancelBtn">停止共享</button>
         </div>
-        <div class="progress-track" id="uploadProgressTrack" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-          <div class="progress-fill" id="uploadProgressFill"></div>
-        </div>
+        <p class="upload-warning">上传者浏览器标签页必须保持打开，直到接收方下载完成；中途关闭页面会导致传输失败。</p>
       </div>
 
       <div id="stateLoading" class="card state-card" role="status" aria-live="polite">
@@ -106,9 +119,9 @@
           </svg>
         </div>
         <p class="state-title">公共频道里还没有文件</p>
-        <p class="state-text">点击「上传文件」即可把文件分享到公共频道；设备所有者在「轻舟」里公开的文件也会显示在这里。</p>
+        <p class="state-text">点击「共享文件」即可在线共享本地文件；设备所有者在「轻舟」里公开的文件也会显示在这里。</p>
         <div class="state-actions">
-          <button type="button" class="pill pill-primary" id="emptyUploadBtn">上传文件</button>
+          <button type="button" class="pill pill-primary" id="emptyUploadBtn">共享文件</button>
           <button type="button" class="pill pill-secondary" id="emptyRefreshBtn">刷新</button>
         </div>
       </div>
@@ -122,10 +135,30 @@
     </footer>
   </div>
 
+  <div class="modal-layer" id="deviceModal" hidden>
+    <div class="modal-scrim" id="deviceModalScrim"></div>
+    <div class="card device-modal" role="dialog" aria-modal="true" aria-labelledby="deviceModalTitle">
+      <div class="device-modal-head">
+        <div class="device-modal-copy">
+          <p class="eyebrow">设备文件</p>
+          <h2 id="deviceModalTitle">设备</h2>
+          <p class="device-meta" id="deviceModalMeta"></p>
+        </div>
+        <button type="button" class="pill pill-secondary pill-small" id="deviceModalClose">关闭</button>
+      </div>
+      <div id="deviceModalState" class="state-card" role="status" aria-live="polite">
+        <p class="state-title" id="deviceModalStateTitle">加载中…</p>
+        <p class="state-text" id="deviceModalStateText"></p>
+      </div>
+      <div id="deviceFileList" class="file-list" hidden></div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
   <noscript>
     <div class="noscript card">当前浏览器无法运行页面脚本，请更换现代浏览器（如 Chrome、Safari、Edge）后再访问。</div>
   </noscript>
+  <script src="assets/browser-source.js"></script>
   <script src="assets/app.js"></script>
 </body>
 </html>

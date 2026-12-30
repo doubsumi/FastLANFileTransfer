@@ -15,6 +15,7 @@ import com.fastlan.qingzhou.backend.model.DevicePlatform
 import com.fastlan.qingzhou.backend.model.DiagnosticSink
 import com.fastlan.qingzhou.backend.model.DiscoveredDevice
 import com.fastlan.qingzhou.backend.model.FileVisibility
+import com.fastlan.qingzhou.backend.model.IncomingDownloadRequest
 import com.fastlan.qingzhou.backend.model.IncomingOffer
 import com.fastlan.qingzhou.backend.model.LocalDevice
 import com.fastlan.qingzhou.backend.model.OfferSendOutcome
@@ -85,7 +86,12 @@ class QingzhouBackend(
     )
 
     private val receiveStore = AndroidMediaStoreReceiveStore(appContext.contentResolver)
-    private val publicUploadStore = AndroidPrivatePublicUploadStore(File(appContext.filesDir, "public-uploads"))
+
+    init {
+        // Upgrade migration: the old version stored browser-uploaded files in this directory.
+        // New versions relay browser online sources and never create it; remove any leftovers.
+        runCatching { File(appContext.filesDir, "public-uploads").deleteRecursively() }
+    }
 
     // Some Wi-Fi drivers filter broadcast frames unless a multicast lock is held. Normal permission,
     // acquired only while the app is online in the foreground and released on background.
@@ -102,7 +108,6 @@ class QingzhouBackend(
     private val engine = QingzhouEngine(
         localDevice = localDevice,
         receiveStore = receiveStore,
-        publicUploadStore = publicUploadStore,
         config = config,
         diagnostics = diagnostics
     )
@@ -121,6 +126,7 @@ class QingzhouBackend(
     val discoveredDevices: StateFlow<List<DiscoveredDevice>> = engine.nearbyDevices
 
     val incomingOffers: StateFlow<List<IncomingOffer>> = engine.incomingOffers
+    val incomingDownloadRequests: StateFlow<List<IncomingDownloadRequest>> = engine.incomingDownloadRequests
     val outgoingOffers: StateFlow<List<OutgoingOffer>> = engine.outgoingOffers
     val transfers: StateFlow<List<TransferSnapshot>> = engine.transfers
     val events: SharedFlow<BackendEvent> = engine.events
@@ -141,9 +147,9 @@ class QingzhouBackend(
             }
         }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    /** Browser-uploaded files shown only on the public channel (never in the published list). */
-    val publicUploads: StateFlow<List<RemoteFileInfo>> =
-        engine.publicUploads.map { list ->
+    /** Browser online-source files shown only on the public channel (never in 已发布). */
+    val relayFiles: StateFlow<List<RemoteFileInfo>> =
+        engine.relayFiles.map { list ->
             list.map { RemoteFileInfo(it.fileId, it.name, it.sizeBytes, it.modifiedAtEpochMillis) }
         }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
@@ -277,9 +283,24 @@ class QingzhouBackend(
     suspend fun downloadPublicRemoteFile(deviceId: String, file: RemoteFileInfo): TransferOutcome =
         engine.downloadRemoteFile(deviceId, file.fileId, file.name, file.sizeBytes, publicContent = true)
 
-    /** Saves a local browser-uploaded public file into Download/轻舟 as a downloadable copy. */
-    suspend fun downloadLocalPublicUpload(fileId: String): TransferOutcome =
-        engine.downloadPublicUploadToReceive(fileId)
+    /** Requests approval from the source device, then downloads its private file with the issued token. */
+    suspend fun downloadPrivateRemoteFile(
+        deviceId: String,
+        file: RemoteFileInfo,
+        onWaiting: () -> Unit
+    ): TransferOutcome = engine.downloadRemoteFileWithRequest(
+        deviceId, file.fileId, file.name, file.sizeBytes, onWaiting
+    )
+
+    /** Source device user approves a received download request for a private file. */
+    fun approveDownloadRequest(requestId: String): Boolean = engine.approveDownloadRequest(requestId)
+
+    /** Source device user rejects a received download request. */
+    fun rejectDownloadRequest(requestId: String): Boolean = engine.rejectDownloadRequest(requestId)
+
+    /** Saves a local browser online-source file into Download/轻舟 as the user's own copy. */
+    suspend fun downloadLocalRelayFile(fileId: String): TransferOutcome =
+        engine.downloadRelayFileToReceive(fileId)
 
     /** Sends a receive invitation for a locally published file to one online device. */
     suspend fun sendOffer(deviceId: String, fileId: String): OfferSendOutcome =

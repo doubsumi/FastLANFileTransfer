@@ -457,9 +457,11 @@ class EngineOfferTest {
             val data = ByteArray(300_000) { ((it * 17 + 5) and 0xFF).toByte() }
             val source = BytesSource("secret.bin", data = data, chunkSize = 70_000)
             val published = pair.engineA.publish(source) // private by default
-            assertEquals("{\"files\":[]}", httpGet("$urlA/api/v1/files").body().toString(Charsets.UTF_8))
+            val listing = httpGet("$urlA/api/v1/files").body().toString(Charsets.UTF_8)
+            assertTrue(listing, listing.contains("\"fileId\":\"${published.fileId}\""))
+            assertTrue(listing, listing.contains("\"visibility\":\"private\""))
 
-            // Without an invitation neither the non-public listing nor content exposes the file.
+            // The file is visible on the device detail list, but without approval/invitation its content is refused.
             val noInvite = httpGet("$urlA/api/v1/files/${published.fileId}/content")
             assertEquals(403, noInvite.statusCode())
             assertEquals("INVITE_INVALID", responseCode(noInvite))

@@ -409,8 +409,7 @@ class CountingReceiveStore : ReceiveStore {
 class EngineRig(
     val engine: QingzhouEngine,
     val discovery: FakeDiscovery,
-    val store: ReceiveStore,
-    val publicUploadStore: ReceiveStore
+    val store: ReceiveStore
 )
 
 fun buildEngine(
@@ -418,21 +417,18 @@ fun buildEngine(
     store: ReceiveStore,
     discovery: FakeDiscovery = FakeDiscovery(),
     config: BackendConfig = BackendConfig(),
-    deviceId: String = UUID.randomUUID().toString(),
-    publicUploadStore: ReceiveStore = MemoryReceiveStore()
+    deviceId: String = UUID.randomUUID().toString()
 ): EngineRig = EngineRig(
     engine = QingzhouEngine(
         localDevice = LocalDevice(deviceId, name, DevicePlatform.ANDROID, Protocol.APP_VERSION),
         receiveStore = store,
-        publicUploadStore = publicUploadStore,
         networkEnvironment = loopbackEnvironment(),
         config = config,
         clock = System::currentTimeMillis,
         discovery = discovery
     ),
     discovery = discovery,
-    store = store,
-    publicUploadStore = publicUploadStore
+    store = store
 )
 
 fun deviceOf(rig: EngineRig, name: String = rig.engine.localDevice.deviceName, host: String = "127.0.0.1", now: Long = System.currentTimeMillis()): DiscoveredDevice =

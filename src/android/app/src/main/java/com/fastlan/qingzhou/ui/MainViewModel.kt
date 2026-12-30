@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.fastlan.qingzhou.backend.model.BackendEvent
 import com.fastlan.qingzhou.backend.model.BackendStatus
 import com.fastlan.qingzhou.backend.model.FileVisibility
+import com.fastlan.qingzhou.backend.model.IncomingDownloadRequest
 import com.fastlan.qingzhou.backend.model.IncomingOffer
 import com.fastlan.qingzhou.backend.model.OfferSendOutcome
 import com.fastlan.qingzhou.backend.model.OutgoingOffer
@@ -62,7 +63,7 @@ data class PublicChannelItem(
     val platform: Platform,
     val file: RemoteFileInfo,
     val isLocal: Boolean,
-    val isPublicUpload: Boolean = false
+    val isBrowserRelay: Boolean = false
 )
 
 /** A device conversation recorded in memory after any interaction (including offers). */
@@ -88,6 +89,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val nearbyDevices: StateFlow<List<NearbyDevice>> = backend.nearbyDevices
     val publishedFiles: StateFlow<List<PublishedFile>> = backend.publishedFiles
     val incomingOffers: StateFlow<List<IncomingOffer>> = backend.incomingOffers
+    val incomingDownloadRequests: StateFlow<List<IncomingDownloadRequest>> = backend.incomingDownloadRequests
     val transfers: StateFlow<List<TransferSnapshot>> = backend.transfers
     val outgoingOffers: StateFlow<List<OutgoingOffer>> = backend.outgoingOffers
     val downloadHistory: StateFlow<List<CompletedDownload>> = backend.downloadHistory
@@ -121,10 +123,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     val publicChannel: StateFlow<List<PublicChannelItem>> = combine(
         backend.publishedFiles,
-        backend.publicUploads,
+        backend.relayFiles,
         backend.nearbyDevices,
         remotePublicFiles
-    ) { localFiles, publicUploads, devices, remote ->
+    ) { localFiles, relayFiles, devices, remote ->
         val items = ArrayList<PublicChannelItem>()
         localFiles.filter { it.visibility == FileVisibility.PUBLIC }.forEach { file ->
             items += PublicChannelItem(
@@ -135,14 +137,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isLocal = true
             )
         }
-        publicUploads.forEach { file ->
+        relayFiles.forEach { file ->
             items += PublicChannelItem(
                 deviceId = backend.localDevice.deviceId,
                 deviceName = backend.localDevice.deviceName,
                 platform = Platform.ANDROID,
                 file = file,
                 isLocal = true,
-                isPublicUpload = true
+                isBrowserRelay = true
             )
         }
         devices.forEach { device ->
@@ -153,7 +155,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         items.sortedWith(
             compareBy(
                 { !it.isLocal },
-                { it.isPublicUpload },
+                { it.isBrowserRelay },
                 { it.deviceName.lowercase() },
                 { it.file.name.lowercase() }
             )
@@ -161,6 +163,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val reportedTerminalTransfers = HashSet<String>()
+    private val pendingPrivateRequests = HashSet<String>()
 
     init {
         backend.refreshDownloadHistory()
@@ -345,8 +348,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (items.isEmpty()) return
         viewModelScope.launch {
             for (item in items) {
-                if (item.isPublicUpload) {
-                    when (val outcome = backend.downloadLocalPublicUpload(item.file.fileId)) {
+                if (item.isBrowserRelay) {
+                    when (val outcome = backend.downloadLocalRelayFile(item.file.fileId)) {
                         is TransferOutcome.Completed -> {
                             backend.refreshDownloadHistory()
                             emitMessage("已下载「${outcome.savedFileName}」到 下载/轻舟")
@@ -408,10 +411,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         recordConversation(device.id, device.name, device.platform, device.httpPort, "下载 ${files.size} 个文件")
         viewModelScope.launch {
             for (file in files) {
-                val outcome = backend.downloadRemoteFile(device.id, file)
-                // Pre-flight failures (offline, busy pair) do not produce a transfer snapshot.
-                if (outcome is TransferOutcome.Failed && outcome.transferId == null) {
-                    emitMessage(outcome.userMessage)
+                if (file.visibility == FileVisibility.PRIVATE) {
+                    val key = "${device.id}:${file.fileId}"
+                    if (!pendingPrivateRequests.add(key)) {
+                        emitMessage("已发送「${file.name}」的下载申请，请等待对方处理")
+                        continue
+                    }
+                    try {
+                        val outcome = backend.downloadPrivateRemoteFile(device.id, file) {
+                            emitMessage("已向「${device.name}」发送「${file.name}」的下载申请，等待对方同意")
+                        }
+                        if (outcome is TransferOutcome.Failed && outcome.transferId == null) {
+                            emitMessage(outcome.userMessage)
+                        }
+                    } finally {
+                        pendingPrivateRequests.remove(key)
+                    }
+                } else {
+                    val outcome = backend.downloadRemoteFile(device.id, file)
+                    // Pre-flight failures (offline, busy pair) do not produce a transfer snapshot.
+                    if (outcome is TransferOutcome.Failed && outcome.transferId == null) {
+                        emitMessage(outcome.userMessage)
+                    }
                 }
             }
         }
@@ -444,6 +465,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun rejectOffer(offer: IncomingOffer) {
         if (backend.rejectOffer(offer.offerId)) {
             emitMessage("已拒绝「${offer.fileName}」的接收邀请")
+        }
+    }
+
+    fun approveDownloadRequest(request: IncomingDownloadRequest) {
+        if (backend.approveDownloadRequest(request.requestId)) {
+            emitMessage("已同意「${request.requesterDeviceName}」下载「${request.fileName}」")
+        } else {
+            emitMessage("文件已不可用，无法同意该下载申请")
+        }
+    }
+
+    fun rejectDownloadRequest(request: IncomingDownloadRequest) {
+        if (backend.rejectDownloadRequest(request.requestId)) {
+            emitMessage("已拒绝「${request.requesterDeviceName}」的下载申请")
         }
     }
 

@@ -119,6 +119,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fastlan.qingzhou.R
 import com.fastlan.qingzhou.backend.model.BackendStatus
 import com.fastlan.qingzhou.backend.model.FileVisibility
+import com.fastlan.qingzhou.backend.model.IncomingDownloadRequest
 import com.fastlan.qingzhou.backend.model.IncomingOffer
 import com.fastlan.qingzhou.backend.model.RemoteFileInfo
 import com.fastlan.qingzhou.backend.model.ServiceState
@@ -187,7 +188,7 @@ private sealed interface SubPage {
 }
 
 private fun publicKey(item: PublicChannelItem): String = when {
-    item.isPublicUpload -> "U:${item.file.fileId}"
+    item.isBrowserRelay -> "U:${item.file.fileId}"
     item.isLocal -> "L:${item.file.fileId}"
     else -> "R:${item.deviceId}:${item.file.fileId}"
 }
@@ -214,6 +215,7 @@ fun QingzhouApp(
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
     val downloadHistory by viewModel.downloadHistory.collectAsStateWithLifecycle()
     val incomingOffers by viewModel.incomingOffers.collectAsStateWithLifecycle()
+    val incomingDownloadRequests by viewModel.incomingDownloadRequests.collectAsStateWithLifecycle()
     val transfers by viewModel.transfers.collectAsStateWithLifecycle()
     val remoteBrowser by viewModel.remoteBrowser.collectAsStateWithLifecycle()
     val settings by viewModel.settingsStore.state.collectAsStateWithLifecycle()
@@ -440,11 +442,19 @@ fun QingzhouApp(
         }
     }
 
-    incomingOffers.firstOrNull()?.let { offer ->
+    val activeOffer = incomingOffers.firstOrNull()
+    val activeDownloadRequest = incomingDownloadRequests.firstOrNull()
+    if (activeOffer != null) {
         IncomingOfferDialog(
-            offer = offer,
+            offer = activeOffer,
             onAccept = viewModel::acceptOffer,
             onReject = viewModel::rejectOffer
+        )
+    } else if (activeDownloadRequest != null) {
+        IncomingDownloadRequestDialog(
+            request = activeDownloadRequest,
+            onApprove = viewModel::approveDownloadRequest,
+            onReject = viewModel::rejectDownloadRequest
         )
     }
 
@@ -1034,7 +1044,7 @@ private fun PublicChannelPage(
                 item(key = "public-empty") {
                     EmptyStateCard(
                         title = "公共频道暂时空着",
-                        detail = "点击「选择文件」即可上传并公开；附近设备与浏览器上传的文件也会显示在这里。",
+                        detail = "点击「选择文件」即可公开本机文件；附近设备与浏览器在线共享的文件也会显示在这里。",
                         icon = Icons.Outlined.Public
                     )
                 }
@@ -1065,14 +1075,14 @@ private fun PublicChannelPage(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    "${formatFileSize(item.file.sizeBytes)} · ${if (item.isPublicUpload) "浏览器上传" else if (item.isLocal) "本机" else item.deviceName}",
+                                    "${formatFileSize(item.file.sizeBytes)} · ${if (item.isBrowserRelay) "浏览器在线" else if (item.isLocal) "本机" else item.deviceName}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            val downloadable = !item.isLocal || item.isPublicUpload
+                            val downloadable = !item.isLocal || item.isBrowserRelay
                             CapsuleActionButton(
                                 text = if (downloadable) "下载" else "链接",
                                 icon = if (downloadable) Icons.Rounded.Download else Icons.Outlined.Link,
@@ -1163,12 +1173,20 @@ private fun DeviceFilesPage(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    formatFileSize(file.sizeBytes),
+                                    if (file.visibility == FileVisibility.PRIVATE) {
+                                        "私有 · ${formatFileSize(file.sizeBytes)}"
+                                    } else {
+                                        formatFileSize(file.sizeBytes)
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            CapsuleActionButton("下载", Icons.Rounded.Download, compact = true) {
+                            CapsuleActionButton(
+                                if (file.visibility == FileVisibility.PRIVATE) "申请下载" else "下载",
+                                if (file.visibility == FileVisibility.PRIVATE) Icons.Outlined.Lock else Icons.Rounded.Download,
+                                compact = true
+                            ) {
                                 onDownload(state.device, listOf(file))
                             }
                         }
@@ -1648,6 +1666,48 @@ private fun AboutRow(label: String, value: String, onClick: (() -> Unit)? = null
 // ---------------------------------------------------------------------------------------------
 // Global dialogs & transfer dock
 // ---------------------------------------------------------------------------------------------
+
+@Composable
+private fun IncomingDownloadRequestDialog(
+    request: IncomingDownloadRequest,
+    onApprove: (IncomingDownloadRequest) -> Unit,
+    onReject: (IncomingDownloadRequest) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = { onReject(request) },
+        shape = DialogShape,
+        icon = { PinkIconTile(Icons.Outlined.Lock, size = 48.dp, iconSize = 24.dp) },
+        title = { Text("收到下载申请", style = MaterialTheme.typography.titleLarge) },
+        text = {
+            Column {
+                Text("「${request.requesterDeviceName}」申请下载你的私有文件")
+                Spacer(Modifier.height(10.dp))
+                Surface(shape = RowShape, color = MaterialTheme.colorScheme.surfaceVariant) {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        FileTypeIcon(request.fileName, size = 36.dp, iconSize = 18.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(request.fileName, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(formatFileSize(request.fileSize), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "只有你点击「同意」后，对方才能下载该文件；下载内容通过加密通道传输。申请有效期约 1 分钟。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onApprove(request) }, shape = CapsuleShape) { Text("同意") }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = { onReject(request) }, shape = CapsuleShape) { Text("拒绝") }
+        }
+    )
+}
 
 @Composable
 private fun IncomingOfferDialog(
