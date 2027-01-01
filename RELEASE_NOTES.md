@@ -9,14 +9,14 @@
 | 文件 | 平台 | 说明 | 大小 |
 | --- | --- | --- | ---: |
 | `Qingzhou-v0.1.7.exe` | Windows | 便携版，单文件自包含（无需安装 .NET） | 168,124,900 字节 |
-| `Qingzhou-v0.1.7-setup.exe` | Windows | Inno Setup 安装版（开始菜单 / 桌面快捷方式 / 右键发送 / 卸载清理） | 52,768,773 字节 |
+| `Qingzhou-v0.1.7-setup.exe` | Windows | Inno Setup 安装版（开始菜单 / 桌面快捷方式 / 右键发送 / 卸载清理） | 52,777,320 字节 |
 | `Qingzhou-v0.1.7.apk` | Android | Release APK（Android 10+，调试签名） | 48,000,637 字节 |
 
 ### 校验和（SHA-256）
 
 ```text
-3894e3c5e12a85dcdb31916e54f9414213b2007cc90a2eb5b809c4a49492871c  Qingzhou-v0.1.7.exe
-73d2e633c771552e88c6667d7e586e2630bfd29a3bdf9807df63801868a02928  Qingzhou-v0.1.7-setup.exe
+3a4040b40cab9d0e893c47aa164f06c61ebd2f39d68ff91f6e5de8b948130908  Qingzhou-v0.1.7.exe
+28a16797d241b4f51531dcd32331e9528b8a0b11700c652a5e0c930b611c4ab9  Qingzhou-v0.1.7-setup.exe
 26b102cabac9d43ec1234f51da4b17c86c82b39ff0f343cda9fc999e90d91e77  Qingzhou-v0.1.7.apk
 ```
 
@@ -34,6 +34,7 @@
 - **浏览器在线源并发流水线**：`browser-source.js` 对每个流最多同时发起 `window` 个 `File.slice().arrayBuffer()` 并发读取，结果按 offset 顺序发送；增加帧缓冲池复用，避免每个分块重复分配/GC。中继分块提升为 **512 KiB**、窗口 **4**（在途 2 MiB），WebSocket 帧上限提升至 1 MiB。
 - **宿主中继减少复制**：Windows 使用 `ArrayPool<byte>` 复用接收缓冲，`DataEvent` 直接持有整帧并由读取流按偏移消费后归还，去掉 `MemoryStream → BlockCopy → payload` 的多重复制；Android `RelayEvent.Data` 携带整帧与 `payloadOffset`，不再为每块额外分配并复制 payload。
 - **App 传输数据面**：默认传输缓冲提升至 **1 MiB**；Android 收发两端先凑满整批再写盘/写 socket，下载循环固定在 `Dispatchers.IO`，接收写入去掉逐块协程上下文切换，私有文件加密移除 `CipherInputStream` 小内部缓冲改为批量 `cipher.update`；Windows 新增局域网专用 `HttpClient`（不走系统代理、`TCP_NODELAY`、4 MiB socket buffer），下载聚合 1 MiB 批量写盘，本地明文响应优先走 `SendFileAsync`（Windows TransmitFile），**AES-CTR 改为 64 KiB 批量 ECB + 向量 XOR**（已与 OpenSSL 标准 AES-256-CTR 输出逐字节比对一致）。
+- **修复 Windows 附近设备连接**：修正局域网专用 HTTP 客户端在 IP 字面量连接时的地址族处理（此前 `DnsEndPoint.AddressFamily` 为 `Unspecified` 导致 Windows 端访问附近设备失败，表现为公共频道不显示附近设备文件、点击设备提示「无法连接到对方设备」；Android 端不受影响）。
 - **下载进度补全**：为本地「浏览器在线源」下载补齐进度条、百分比、实时速度与取消能力（Windows `DownloadLocalRelayFileAsync` 与 Android `downloadRelayFileToReceive`），此前该路径仅有完成/失败提示。
 
 ### 页面提醒与交互

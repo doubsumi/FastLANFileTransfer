@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 
@@ -21,22 +22,34 @@ internal static class LanHttpClientFactory
         };
         handler.ConnectCallback = async (context, token) =>
         {
-            var socket = new Socket(context.DnsEndPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+            // DnsEndPoint.AddressFamily is Unspecified for IP literals (the normal LAN case), so
+            // derive the family from the parsed address and fall back to a dual-mode socket for
+            // hostnames. Passing Unspecified to the Socket constructor makes every connect fail.
+            Socket socket;
+            EndPoint target;
+            if (IPAddress.TryParse(context.DnsEndPoint.Host, out var address))
             {
-                NoDelay = true
-            };
+                socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                target = new IPEndPoint(address, context.DnsEndPoint.Port);
+            }
+            else
+            {
+                socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+                target = context.DnsEndPoint;
+            }
+            socket.NoDelay = true;
             try
             {
-                socket.ReceiveBufferSize = socketBufferBytes;
-                socket.SendBufferSize = socketBufferBytes;
-            }
-            catch
-            {
-                // Some platforms cap or reject explicit buffer sizes; OS autotuning remains in effect.
-            }
-            try
-            {
-                await socket.ConnectAsync(context.DnsEndPoint, token);
+                try
+                {
+                    socket.ReceiveBufferSize = socketBufferBytes;
+                    socket.SendBufferSize = socketBufferBytes;
+                }
+                catch
+                {
+                    // Some platforms cap or reject explicit buffer sizes; OS autotuning remains in effect.
+                }
+                await socket.ConnectAsync(target, token);
                 return new NetworkStream(socket, ownsSocket: true);
             }
             catch
